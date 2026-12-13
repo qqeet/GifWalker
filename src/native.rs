@@ -6,17 +6,21 @@ use crate::{
 };
 use std::{
     cell::RefCell,
-    ffi::OsString,
+    ffi::{c_void, OsString},
     mem::size_of,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::OnceLock,
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{LibraryLoader::GetModuleHandleW, Threading::*},
+    System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        Threading::*,
+    },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         Shell::*,
@@ -333,6 +337,269 @@ pub(crate) unsafe fn overlay_event(h: HWND, msg: u32, w: WPARAM) -> Option<LRESU
     }
 }
 
+/// Maximum top-level windows inspected above an overlay via `GW_HWNDPREV`.
+pub const MAX_ZORDER_WALK: usize = 128;
+
+const DWMWA_CLOAKED: u32 = 14;
+
+type DwmGetWindowAttributeFn = unsafe extern "system" fn(
+    hwnd: HWND,
+    dw_attribute: u32,
+    pv_attribute: *mut c_void,
+    cb_attribute: u32,
+) -> i32;
+
+fn dwm_get_window_attribute() -> Option<DwmGetWindowAttributeFn> {
+    static FN: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let name = wide("dwmapi.dll");
+        let module = LoadLibraryW(name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"DwmGetWindowAttribute".as_ptr().cast::<u8>())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwmGetWindowAttributeFn,
+        >(proc))
+    })
+}
+
+unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+    let Some(func) = dwm_get_window_attribute() else {
+        return false;
+    };
+    let mut cloaked: u32 = 0;
+    let hr = func(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast::<c_void>(),
+        size_of::<u32>() as u32,
+    );
+    hr == 0 && cloaked != 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AboveWindow {
+    pub hwnd: usize,
+    pub visible: bool,
+    pub iconic: bool,
+    pub topmost: bool,
+    pub cloaked: bool,
+    pub empty_rect: bool,
+    pub child: bool,
+    pub class_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopmostSnapshot {
+    pub visible: bool,
+    pub iconic: bool,
+    pub has_topmost_flag: bool,
+    pub normal_window_above: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopmostDrift {
+    Healthy,
+    ExternallyHidden,
+    Minimized,
+    TopmostFlagLost,
+    NormalWindowAbove(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopmostRestoreAction {
+    AssertTopmost,
+    BounceTopmost,
+    ShowAndAssertTopmost,
+}
+
+pub fn is_ignored_zorder_system_class(class: &str) -> bool {
+    const IGNORED: &[&str] = &[
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TaskListThumbnailWnd",
+        "Windows.UI.Core.CoreWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "MultitaskingViewFrame",
+        "XamlExplorerHostIslandWindow",
+        "ImmersiveLauncher",
+        "ApplicationManager_ImmersiveShellWindow",
+        "EdgeUiInputTopWndClass",
+        "ForegroundStaging",
+        "Windows.UI.Input.InputSite.WindowClass",
+        "MSCTFIME UI",
+        "IME",
+        "#32768",
+        "tooltips_class32",
+        "SysShadow",
+    ];
+    IGNORED.iter().any(|c| c.eq_ignore_ascii_case(class))
+}
+
+pub fn is_offending_normal_window_above(w: &AboveWindow) -> bool {
+    w.visible
+        && !w.iconic
+        && !w.topmost
+        && !w.cloaked
+        && !w.empty_rect
+        && !w.child
+        && !is_ignored_zorder_system_class(&w.class_name)
+}
+
+pub fn find_normal_window_above(above: &[AboveWindow]) -> Option<usize> {
+    above
+        .iter()
+        .take(MAX_ZORDER_WALK)
+        .find(|w| is_offending_normal_window_above(w))
+        .map(|w| w.hwnd)
+}
+
+pub fn classify_topmost_drift(snapshot: &TopmostSnapshot) -> TopmostDrift {
+    if snapshot.iconic {
+        TopmostDrift::Minimized
+    } else if !snapshot.visible {
+        TopmostDrift::ExternallyHidden
+    } else if !snapshot.has_topmost_flag {
+        TopmostDrift::TopmostFlagLost
+    } else if let Some(blocker) = snapshot.normal_window_above {
+        TopmostDrift::NormalWindowAbove(blocker)
+    } else {
+        TopmostDrift::Healthy
+    }
+}
+
+pub trait TopmostOps {
+    /// # Safety
+    /// `hwnd` must be null or a valid Win32 window handle.
+    unsafe fn inspect(&mut self, hwnd: HWND) -> TopmostSnapshot;
+
+    /// # Safety
+    /// `hwnd` must be null or a valid Win32 window handle.
+    unsafe fn restore(&mut self, hwnd: HWND, action: TopmostRestoreAction);
+}
+
+#[derive(Default)]
+pub struct Win32TopmostOps;
+
+impl TopmostOps for Win32TopmostOps {
+    unsafe fn inspect(&mut self, hwnd: HWND) -> TopmostSnapshot {
+        unsafe { inspect_topmost_win32(hwnd) }
+    }
+
+    unsafe fn restore(&mut self, hwnd: HWND, action: TopmostRestoreAction) {
+        unsafe { restore_topmost_win32(hwnd, action) }
+    }
+}
+
+/// Inspects live Win32 Z-order and visibility state for an overlay window.
+///
+/// # Safety
+/// `hwnd` must be null or a valid Win32 window handle.
+pub unsafe fn inspect_topmost_win32(hwnd: HWND) -> TopmostSnapshot {
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return TopmostSnapshot {
+                visible: true,
+                iconic: false,
+                has_topmost_flag: true,
+                normal_window_above: None,
+            };
+        }
+        let visible = IsWindowVisible(hwnd) != 0;
+        let iconic = IsIconic(hwnd) != 0;
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let has_topmost_flag = (ex & WS_EX_TOPMOST) != 0;
+        if iconic || !visible || !has_topmost_flag {
+            return TopmostSnapshot {
+                visible,
+                iconic,
+                has_topmost_flag,
+                normal_window_above: None,
+            };
+        }
+
+        let mut normal_window_above = None;
+        let mut cur = hwnd;
+        for _ in 0..MAX_ZORDER_WALK {
+            let prev = GetWindow(cur, GW_HWNDPREV);
+            if prev.is_null() || prev == cur || prev == hwnd {
+                break;
+            }
+            cur = prev;
+
+            if IsWindowVisible(prev) == 0 || IsIconic(prev) != 0 {
+                continue;
+            }
+            let other_ex = GetWindowLongPtrW(prev, GWL_EXSTYLE) as u32;
+            if (other_ex & WS_EX_TOPMOST) != 0 {
+                continue;
+            }
+            let other_style = GetWindowLongPtrW(prev, GWL_STYLE) as u32;
+            if (other_style & WS_CHILD) != 0 {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(prev, &mut rect) == 0
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+            {
+                continue;
+            }
+            if is_window_cloaked(prev) {
+                continue;
+            }
+            let mut class_buf = [0u16; 128];
+            let len = GetClassNameW(prev, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            let class_name = if len > 0 {
+                as_string(&class_buf)
+            } else {
+                String::new()
+            };
+            if is_ignored_zorder_system_class(&class_name) {
+                continue;
+            }
+            normal_window_above = Some(prev as usize);
+            break;
+        }
+
+        TopmostSnapshot {
+            visible,
+            iconic,
+            has_topmost_flag,
+            normal_window_above,
+        }
+    }
+}
+
+/// Restores topmost Z-order (and visibility when requested) without activating or moving `hwnd`.
+///
+/// # Safety
+/// `hwnd` must be null or a valid Win32 window handle.
+pub unsafe fn restore_topmost_win32(hwnd: HWND, action: TopmostRestoreAction) {
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return;
+        }
+        const FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        match action {
+            TopmostRestoreAction::AssertTopmost => {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, FLAGS);
+            }
+            TopmostRestoreAction::BounceTopmost => {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, FLAGS);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, FLAGS);
+            }
+            TopmostRestoreAction::ShowAndAssertTopmost => {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, FLAGS);
+            }
+        }
+    }
+}
+
 impl LayeredWindow {
     pub(crate) fn configure(&self, pass: bool, top: bool) {
         unsafe {
@@ -351,9 +618,13 @@ impl LayeredWindow {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
         }
+    }
+
+    pub(crate) fn assert_topmost(&self) {
+        unsafe { restore_topmost_win32(self.hwnd, TopmostRestoreAction::AssertTopmost) }
     }
 }
 

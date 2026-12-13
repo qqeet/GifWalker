@@ -1,4 +1,9 @@
-use crate::{media::Media, overlay::LayeredWindow, runner::AnimClock};
+use crate::{
+    media::Media,
+    native::{classify_topmost_drift, TopmostDrift, TopmostOps, TopmostRestoreAction},
+    overlay::LayeredWindow,
+    runner::AnimClock,
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -70,6 +75,119 @@ pub const MAX_RENDER_RETRIES: u32 = 5;
 const BASE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
+pub const ZORDER_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+pub const ZORDER_RETRY_BASE: Duration = Duration::from_secs(1);
+pub const ZORDER_COOLDOWN: Duration = Duration::from_secs(30);
+pub const MAX_ZORDER_RETRIES: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopmostCheckOutcome {
+    Skipped,
+    Throttled,
+    Healthy,
+    Restored(TopmostDrift),
+    Deferred(TopmostDrift),
+    Failed(TopmostDrift),
+}
+
+#[derive(Clone, Debug, Default)]
+struct TopmostGuard {
+    next_check: Option<Instant>,
+    retry_not_before: Option<Instant>,
+    consecutive_failures: u32,
+    suppressed_drift: Option<TopmostDrift>,
+}
+
+impl TopmostGuard {
+    fn reset(&mut self, now: Instant) {
+        self.next_check = Some(now + ZORDER_CHECK_INTERVAL);
+        self.retry_not_before = None;
+        self.consecutive_failures = 0;
+        self.suppressed_drift = None;
+    }
+
+    fn clear(&mut self) {
+        self.next_check = None;
+        self.retry_not_before = None;
+        self.consecutive_failures = 0;
+        self.suppressed_drift = None;
+    }
+
+    fn request_immediate(&mut self, now: Instant) {
+        self.next_check = Some(now);
+        self.retry_not_before = None;
+        self.consecutive_failures = 0;
+        self.suppressed_drift = None;
+    }
+
+    fn check_and_repair<O: TopmostOps>(
+        &mut self,
+        now: Instant,
+        hwnd: HWND,
+        ops: &mut O,
+    ) -> TopmostCheckOutcome {
+        if self.next_check.is_some_and(|t| now < t) {
+            return TopmostCheckOutcome::Throttled;
+        }
+        self.next_check = Some(now + ZORDER_CHECK_INTERVAL);
+
+        let drift = classify_topmost_drift(&unsafe { ops.inspect(hwnd) });
+        if drift == TopmostDrift::Healthy {
+            self.consecutive_failures = 0;
+            self.retry_not_before = None;
+            self.suppressed_drift = None;
+            return TopmostCheckOutcome::Healthy;
+        }
+
+        if self.suppressed_drift.is_some_and(|prev| prev != drift) {
+            self.consecutive_failures = 0;
+            self.retry_not_before = None;
+            self.suppressed_drift = None;
+        }
+
+        if self.retry_not_before.is_some_and(|t| now < t) {
+            return TopmostCheckOutcome::Deferred(drift);
+        }
+
+        let initial_action = match drift {
+            TopmostDrift::Minimized | TopmostDrift::ExternallyHidden => {
+                TopmostRestoreAction::ShowAndAssertTopmost
+            }
+            TopmostDrift::TopmostFlagLost | TopmostDrift::NormalWindowAbove(_) => {
+                TopmostRestoreAction::AssertTopmost
+            }
+            TopmostDrift::Healthy => return TopmostCheckOutcome::Healthy,
+        };
+        unsafe { ops.restore(hwnd, initial_action) };
+
+        let mut after = classify_topmost_drift(&unsafe { ops.inspect(hwnd) });
+        if matches!(after, TopmostDrift::NormalWindowAbove(_)) {
+            unsafe { ops.restore(hwnd, TopmostRestoreAction::BounceTopmost) };
+            after = classify_topmost_drift(&unsafe { ops.inspect(hwnd) });
+        }
+
+        if after == TopmostDrift::Healthy {
+            self.consecutive_failures = 0;
+            self.retry_not_before = None;
+            self.suppressed_drift = None;
+            TopmostCheckOutcome::Restored(drift)
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.suppressed_drift = Some(after);
+            let wait = if self.consecutive_failures >= MAX_ZORDER_RETRIES {
+                ZORDER_COOLDOWN
+            } else {
+                let shift = (self.consecutive_failures - 1).min(4);
+                ZORDER_RETRY_BASE
+                    .saturating_mul(1u32 << shift)
+                    .min(ZORDER_COOLDOWN)
+            };
+            self.retry_not_before = Some(now + wait);
+            TopmostCheckOutcome::Failed(after)
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenderFault {
@@ -91,6 +209,7 @@ pub struct Sprite {
     needs_present: bool,
     consecutive_failures: u32,
     suspended: bool,
+    zorder_guard: TopmostGuard,
     #[cfg(test)]
     fault: RenderFault,
     #[cfg(test)]
@@ -117,6 +236,7 @@ impl Sprite {
             needs_present: true,
             consecutive_failures: 0,
             suspended: false,
+            zorder_guard: TopmostGuard::default(),
             #[cfg(test)]
             fault: RenderFault::None,
             #[cfg(test)]
@@ -181,6 +301,40 @@ impl Sprite {
         if let Some(s) = self.surface.as_mut() {
             s.window.hide();
         }
+        self.zorder_guard.clear();
+    }
+
+    pub fn request_zorder_check(&mut self, now: Instant) {
+        self.zorder_guard.request_immediate(now);
+    }
+
+    pub fn maintain_zorder_with<O: TopmostOps>(
+        &mut self,
+        now: Instant,
+        effective_top: bool,
+        ops: &mut O,
+    ) -> TopmostCheckOutcome {
+        if self.suspended || !effective_top {
+            self.zorder_guard.clear();
+            return TopmostCheckOutcome::Skipped;
+        }
+        let Some(s) = self.surface.as_ref() else {
+            self.zorder_guard.clear();
+            return TopmostCheckOutcome::Skipped;
+        };
+        if !s.window.is_visible() {
+            self.zorder_guard.clear();
+            return TopmostCheckOutcome::Skipped;
+        }
+        let hwnd = s.window.hwnd();
+        let outcome = self.zorder_guard.check_and_repair(now, hwnd, ops);
+        if matches!(
+            outcome,
+            TopmostCheckOutcome::Restored(TopmostDrift::Minimized | TopmostDrift::ExternallyHidden)
+        ) {
+            self.needs_present = true;
+        }
+        outcome
     }
 
     pub fn window_counters(&self) -> (u64, u64) {
@@ -291,10 +445,18 @@ impl Sprite {
                 pose: p,
             });
             self.needs_present = true;
+            self.zorder_guard.reset(now);
         }
         let s = self.surface.as_mut().unwrap();
         if (s.pose.pass, s.pose.top) != (p.pass, p.top) {
             s.window.configure(p.pass, p.top);
+            if s.pose.top != p.top {
+                if p.top {
+                    self.zorder_guard.reset(now);
+                } else {
+                    self.zorder_guard.clear();
+                }
+            }
         }
         if changed || self.needs_present || s.pose.flip != p.flip {
             self.needs_present = true;
@@ -335,6 +497,10 @@ impl Sprite {
             self.needs_present = false;
             if created || !s.window.is_visible() {
                 s.window.show_no_activate();
+                if p.top {
+                    s.window.assert_topmost();
+                    self.zorder_guard.reset(now);
+                }
             }
         } else {
             #[cfg(test)]
@@ -353,6 +519,10 @@ impl Sprite {
             s.window.move_to(x, y)?;
             if !s.window.is_visible() {
                 s.window.show_no_activate();
+                if p.top {
+                    s.window.assert_topmost();
+                    self.zorder_guard.reset(now);
+                }
             }
         }
         s.pose = p;

@@ -3,10 +3,10 @@ use crate::{
     bridge::{Action, Screen},
     media::{self, Media, Purpose, Slot, Source, ROLES},
     motion::{self, Area, Display, Follower, Walker, CURSOR_MAX_WIDTH_PX},
-    native::{self, Event, HostWindow, Instance},
+    native::{self, Event, HostWindow, Instance, TopmostDrift, TopmostOps, Win32TopmostOps},
     overlay::{cursor_pos, init_dpi_awareness, HighResTimer},
     profile::{Change, Profile, Role, Settings},
-    render::{Playback, Pose, Sprite},
+    render::{Playback, Pose, Sprite, TopmostCheckOutcome},
     ui::{
         tray::{Command as TrayCommand, Tray, TrayState},
         Ui,
@@ -798,12 +798,53 @@ impl Controller {
         let now = Instant::now();
         if let Some(s) = self.desktop_sprite.as_mut() {
             s.resume_from_failure(now);
+            s.request_zorder_check(now);
         }
         if let Some(s) = self.cursor_sprite.as_mut() {
             s.resume_from_failure(now);
+            s.request_zorder_check(now);
         }
         self.force_desktop_redraw = true;
         self.force_cursor_redraw = true;
+    }
+
+    pub fn maintain_zorder(&mut self, now: Instant) {
+        let mut ops = Win32TopmostOps;
+        let _ = self.maintain_zorder_with(now, &mut ops);
+    }
+
+    pub fn maintain_zorder_with<O: TopmostOps>(
+        &mut self,
+        now: Instant,
+        ops: &mut O,
+    ) -> (TopmostCheckOutcome, TopmostCheckOutcome) {
+        let desktop_top = self.effective_desktop_settings().desktop_enabled
+            && !self.desktop_hidden_fs
+            && self.effective_desktop_settings().topmost;
+        let desktop_outcome = match self.desktop_sprite.as_mut() {
+            Some(sprite) => sprite.maintain_zorder_with(now, desktop_top, ops),
+            None => TopmostCheckOutcome::Skipped,
+        };
+        if matches!(
+            desktop_outcome,
+            TopmostCheckOutcome::Restored(TopmostDrift::Minimized | TopmostDrift::ExternallyHidden)
+        ) {
+            self.force_desktop_redraw = true;
+        }
+
+        let cursor_top = self.effective_cursor_settings().cursor_enabled && !self.cursor_hidden_fs;
+        let cursor_outcome = match self.cursor_sprite.as_mut() {
+            Some(sprite) => sprite.maintain_zorder_with(now, cursor_top, ops),
+            None => TopmostCheckOutcome::Skipped,
+        };
+        if matches!(
+            cursor_outcome,
+            TopmostCheckOutcome::Restored(TopmostDrift::Minimized | TopmostDrift::ExternallyHidden)
+        ) {
+            self.force_cursor_redraw = true;
+        }
+
+        (desktop_outcome, cursor_outcome)
     }
 
     pub fn check_fullscreen(&mut self, fg: Option<Area>) {
@@ -1162,6 +1203,8 @@ pub fn run(open_settings_immediately: bool) -> i32 {
                 ctrl.emit_notice(&mut ui, &tray, MSG_RENDER_SUSPENDED, true);
             }
         }
+
+        ctrl.maintain_zorder(now);
 
         let delay = ctrl.next_wakeup(Instant::now(), &ui);
         instance.wait(&timer, delay);
@@ -2535,5 +2578,797 @@ mod tests {
         assert!(native::events().is_empty());
         inst_a.poll_signals();
         assert_eq!(native::events(), vec![Event::Quit]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockRestoreBehavior {
+        AlwaysRecover,
+        RequireBounceForNormalAbove,
+        Immovable,
+    }
+
+    struct MockHwndState {
+        visible: bool,
+        iconic: bool,
+        has_topmost_flag: bool,
+        above: Vec<native::AboveWindow>,
+        behavior: MockRestoreBehavior,
+    }
+
+    impl MockHwndState {
+        fn healthy() -> Self {
+            Self {
+                visible: true,
+                iconic: false,
+                has_topmost_flag: true,
+                above: Vec::new(),
+                behavior: MockRestoreBehavior::AlwaysRecover,
+            }
+        }
+    }
+
+    struct MockTopmostOps {
+        states: std::collections::HashMap<usize, MockHwndState>,
+        inspects: Vec<usize>,
+        restores: Vec<(usize, native::TopmostRestoreAction)>,
+    }
+
+    impl MockTopmostOps {
+        fn new() -> Self {
+            Self {
+                states: std::collections::HashMap::new(),
+                inspects: Vec::new(),
+                restores: Vec::new(),
+            }
+        }
+
+        fn set(&mut self, hwnd: windows_sys::Win32::Foundation::HWND, state: MockHwndState) {
+            self.states.insert(hwnd as usize, state);
+        }
+    }
+
+    impl native::TopmostOps for MockTopmostOps {
+        unsafe fn inspect(
+            &mut self,
+            hwnd: windows_sys::Win32::Foundation::HWND,
+        ) -> native::TopmostSnapshot {
+            let key = hwnd as usize;
+            self.inspects.push(key);
+            let st = self
+                .states
+                .get(&key)
+                .expect("mock hwnd state must be registered");
+            let normal_window_above = if st.visible && !st.iconic && st.has_topmost_flag {
+                native::find_normal_window_above(&st.above)
+            } else {
+                None
+            };
+            native::TopmostSnapshot {
+                visible: st.visible,
+                iconic: st.iconic,
+                has_topmost_flag: st.has_topmost_flag,
+                normal_window_above,
+            }
+        }
+
+        unsafe fn restore(
+            &mut self,
+            hwnd: windows_sys::Win32::Foundation::HWND,
+            action: native::TopmostRestoreAction,
+        ) {
+            let key = hwnd as usize;
+            self.restores.push((key, action));
+            let st = self
+                .states
+                .get_mut(&key)
+                .expect("mock hwnd state must be registered");
+            if matches!(st.behavior, MockRestoreBehavior::Immovable) {
+                return;
+            }
+            match action {
+                native::TopmostRestoreAction::ShowAndAssertTopmost => {
+                    st.visible = true;
+                    st.iconic = false;
+                    st.has_topmost_flag = true;
+                    if matches!(st.behavior, MockRestoreBehavior::AlwaysRecover) {
+                        st.above
+                            .retain(|w| !native::is_offending_normal_window_above(w));
+                    }
+                }
+                native::TopmostRestoreAction::AssertTopmost => {
+                    st.has_topmost_flag = true;
+                    if matches!(st.behavior, MockRestoreBehavior::AlwaysRecover) {
+                        st.above
+                            .retain(|w| !native::is_offending_normal_window_above(w));
+                    }
+                }
+                native::TopmostRestoreAction::BounceTopmost => {
+                    st.has_topmost_flag = true;
+                    st.above
+                        .retain(|w| !native::is_offending_normal_window_above(w));
+                }
+            }
+        }
+    }
+
+    fn make_above(
+        hwnd: usize,
+        class_name: &str,
+        topmost: bool,
+        visible: bool,
+        iconic: bool,
+        cloaked: bool,
+    ) -> native::AboveWindow {
+        native::AboveWindow {
+            hwnd,
+            visible,
+            iconic,
+            topmost,
+            cloaked,
+            empty_rect: false,
+            child: false,
+            class_name: class_name.to_owned(),
+        }
+    }
+
+    fn open_both_enabled_profile(name: &str, desktop_topmost: bool) -> Profile {
+        let root = test_dir(name);
+        let mut prof = Profile::open_in_place(&root.join("GifWalker")).unwrap();
+        let mut s = prof.settings.clone();
+        s.desktop_enabled = true;
+        s.cursor_enabled = true;
+        s.topmost = desktop_topmost;
+        prof.save(s, Change::Keep, Change::Keep).unwrap();
+        prof
+    }
+
+    #[test]
+    fn zorder_lost_flag_recovers_cursor_and_topmost_desktop_without_per_frame_spam() {
+        let prof = open_both_enabled_profile("zorder-lost-flag", true);
+        let mut t = Instant::now();
+        let mut ctrl = Controller::new(prof, test_displays(), (200, 200), t, true).unwrap();
+        let mut ui = Ui::new();
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+
+        let d_hwnd = ctrl.desktop_sprite.as_ref().unwrap().hwnd().unwrap();
+        let c_hwnd = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap();
+        let d_pose_before = ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap();
+        let c_pose_before = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+
+        let mut ops = MockTopmostOps::new();
+        ops.set(
+            d_hwnd,
+            MockHwndState {
+                has_topmost_flag: false,
+                ..MockHwndState::healthy()
+            },
+        );
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                has_topmost_flag: false,
+                ..MockHwndState::healthy()
+            },
+        );
+
+        // Within ZORDER_CHECK_INTERVAL: throttled (no per-frame enumeration or forcing).
+        t += Duration::from_millis(16);
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Throttled,
+                TopmostCheckOutcome::Throttled
+            )
+        );
+        assert!(ops.inspects.is_empty());
+        assert!(ops.restores.is_empty());
+
+        // Once interval elapses, both roles detect lost WS_EX_TOPMOST and restore cleanly.
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Restored(TopmostDrift::TopmostFlagLost),
+                TopmostCheckOutcome::Restored(TopmostDrift::TopmostFlagLost),
+            )
+        );
+        assert_eq!(
+            ops.restores,
+            vec![
+                (d_hwnd as usize, native::TopmostRestoreAction::AssertTopmost),
+                (c_hwnd as usize, native::TopmostRestoreAction::AssertTopmost),
+            ]
+        );
+        assert_eq!(
+            ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap(),
+            d_pose_before
+        );
+        assert_eq!(
+            ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap(),
+            c_pose_before
+        );
+
+        // Next due check sees Healthy and performs zero restores.
+        ops.restores.clear();
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (TopmostCheckOutcome::Healthy, TopmostCheckOutcome::Healthy)
+        );
+        assert!(ops.restores.is_empty());
+    }
+
+    #[test]
+    fn zorder_intact_flag_with_normal_window_above_detects_and_escalates_bounce() {
+        let prof = open_both_enabled_profile("zorder-intact-flag-normal-above", true);
+        let mut t = Instant::now();
+        let mut ctrl = Controller::new(prof, test_displays(), (240, 240), t, true).unwrap();
+        let mut ui = Ui::new();
+        ctrl.tick(t, (240, 240), &mut ui).unwrap();
+
+        let d_hwnd = ctrl.desktop_sprite.as_ref().unwrap().hwnd().unwrap();
+        let c_hwnd = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap();
+
+        // Reproduce live evidence: WS_EX_TOPMOST still true, yet rank 8/9 with
+        // normal non-topmost editor & ordinary maximized window above overlays.
+        let drifted_above = vec![
+            make_above(101, "Shell_TrayWnd", true, true, false, false),
+            make_above(102, "Chrome_WidgetWin_1", false, true, false, false),
+            make_above(103, "Notepad", false, true, false, false),
+        ];
+
+        let mut ops = MockTopmostOps::new();
+        // Desktop recovers on gentle AssertTopmost; Cursor simulates stale-flag no-op
+        // requiring BounceTopmost (HWND_NOTOPMOST -> HWND_TOPMOST).
+        ops.set(
+            d_hwnd,
+            MockHwndState {
+                has_topmost_flag: true,
+                above: drifted_above.clone(),
+                behavior: MockRestoreBehavior::AlwaysRecover,
+                ..MockHwndState::healthy()
+            },
+        );
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                has_topmost_flag: true,
+                above: drifted_above,
+                behavior: MockRestoreBehavior::RequireBounceForNormalAbove,
+                ..MockHwndState::healthy()
+            },
+        );
+
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Restored(TopmostDrift::NormalWindowAbove(102)),
+                TopmostCheckOutcome::Restored(TopmostDrift::NormalWindowAbove(102)),
+            )
+        );
+        assert_eq!(
+            ops.restores,
+            vec![
+                (d_hwnd as usize, native::TopmostRestoreAction::AssertTopmost),
+                (c_hwnd as usize, native::TopmostRestoreAction::AssertTopmost),
+                (c_hwnd as usize, native::TopmostRestoreAction::BounceTopmost),
+            ]
+        );
+
+        // Win+D Show Desktop raising WorkerW above cursor overlay is also detected & recovered.
+        ops.restores.clear();
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                has_topmost_flag: true,
+                above: vec![make_above(201, "WorkerW", false, true, false, false)],
+                behavior: MockRestoreBehavior::AlwaysRecover,
+                ..MockHwndState::healthy()
+            },
+        );
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Healthy,
+                TopmostCheckOutcome::Restored(TopmostDrift::NormalWindowAbove(201)),
+            )
+        );
+        assert_eq!(
+            ops.restores,
+            vec![(c_hwnd as usize, native::TopmostRestoreAction::AssertTopmost)]
+        );
+    }
+
+    #[test]
+    fn zorder_healthy_ignores_legitimate_topmost_system_cloaked_and_bounds_immovable_retries() {
+        let prof = open_both_enabled_profile("zorder-healthy-and-bounded", true);
+        let mut t = Instant::now();
+        let mut ctrl = Controller::new(prof, test_displays(), (200, 200), t, true).unwrap();
+        let mut ui = Ui::new();
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+
+        let d_hwnd = ctrl.desktop_sprite.as_ref().unwrap().hwnd().unwrap();
+        let c_hwnd = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap();
+
+        // Legitimate topmost apps, system/shell UI, cloaked UWP, hidden, minimized,
+        // empty-rect, and child windows must NEVER trigger restoration or fighting.
+        let mut benign_above = vec![
+            make_above(301, "OtherTopmostApp", true, true, false, false),
+            make_above(302, "Shell_TrayWnd", false, true, false, false),
+            make_above(303, "Windows.UI.Core.CoreWindow", false, true, false, false),
+            make_above(
+                304,
+                "XamlExplorerHostIslandWindow",
+                false,
+                true,
+                false,
+                false,
+            ),
+            make_above(305, "MultitaskingViewFrame", false, true, false, false),
+            make_above(306, "ApplicationFrameWindow", false, true, false, true), // cloaked
+            make_above(307, "Notepad", false, false, false, false),              // hidden
+            make_above(308, "Chrome_WidgetWin_1", false, true, true, false),     // minimized
+            make_above(309, "#32768", false, true, false, false),                // menu
+            make_above(310, "tooltips_class32", false, true, false, false),
+            native::AboveWindow {
+                hwnd: 311,
+                visible: true,
+                iconic: false,
+                topmost: false,
+                cloaked: false,
+                empty_rect: true,
+                child: false,
+                class_name: "ZeroRectHelper".to_owned(),
+            },
+            native::AboveWindow {
+                hwnd: 312,
+                visible: true,
+                iconic: false,
+                topmost: false,
+                cloaked: false,
+                empty_rect: false,
+                child: true,
+                class_name: "ChildHost".to_owned(),
+            },
+        ];
+        // Also verify MAX_ZORDER_WALK bounds scanning strictly.
+        let mut deep_stack = Vec::with_capacity(native::MAX_ZORDER_WALK + 2);
+        for i in 0..native::MAX_ZORDER_WALK {
+            deep_stack.push(make_above(
+                1000 + i,
+                "TopmostPeer",
+                true,
+                true,
+                false,
+                false,
+            ));
+        }
+        deep_stack.push(make_above(9999, "Notepad", false, true, false, false));
+        assert_eq!(native::find_normal_window_above(&deep_stack), None);
+
+        let mut ops = MockTopmostOps::new();
+        ops.set(
+            d_hwnd,
+            MockHwndState {
+                above: benign_above.clone(),
+                ..MockHwndState::healthy()
+            },
+        );
+        benign_above.push(make_above(
+            d_hwnd as usize,
+            "GifWalker.Layered",
+            true,
+            true,
+            false,
+            false,
+        ));
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                above: benign_above,
+                ..MockHwndState::healthy()
+            },
+        );
+
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (TopmostCheckOutcome::Healthy, TopmostCheckOutcome::Healthy)
+        );
+        assert!(ops.restores.is_empty());
+
+        // Immovable blocker triggers bounded retries with exponential backoff and cooldown.
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                above: vec![make_above(401, "UnknownBandUi", false, true, false, false)],
+                behavior: MockRestoreBehavior::Immovable,
+                ..MockHwndState::healthy()
+            },
+        );
+
+        // Attempt 1 (Assert + Bounce) fails -> backoff 1s
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops).1,
+            TopmostCheckOutcome::Failed(TopmostDrift::NormalWindowAbove(401))
+        );
+        assert_eq!(ops.restores.len(), 2);
+
+        // 500ms later: deferred (0 restores)
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops).1,
+            TopmostCheckOutcome::Deferred(TopmostDrift::NormalWindowAbove(401))
+        );
+        assert_eq!(ops.restores.len(), 2);
+
+        // +500ms (total 1s): attempt 2 fails -> backoff 2s
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops).1,
+            TopmostCheckOutcome::Failed(TopmostDrift::NormalWindowAbove(401))
+        );
+        assert_eq!(ops.restores.len(), 4);
+
+        // +2s: attempt 3 (MAX_ZORDER_RETRIES) fails -> 30s cooldown
+        t += Duration::from_secs(2);
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops).1,
+            TopmostCheckOutcome::Failed(TopmostDrift::NormalWindowAbove(401))
+        );
+        assert_eq!(ops.restores.len(), 6);
+
+        // During 30s cooldown: repeated checks stay Deferred with ZERO extra restores.
+        for _ in 0..10 {
+            t += Duration::from_secs(2);
+            assert_eq!(
+                ctrl.maintain_zorder_with(t, &mut ops).1,
+                TopmostCheckOutcome::Deferred(TopmostDrift::NormalWindowAbove(401))
+            );
+        }
+        assert_eq!(ops.restores.len(), 6);
+
+        // If a different real normal window appears, backoff resets and recovers immediately.
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                above: vec![make_above(402, "Notepad", false, true, false, false)],
+                behavior: MockRestoreBehavior::AlwaysRecover,
+                ..MockHwndState::healthy()
+            },
+        );
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops).1,
+            TopmostCheckOutcome::Restored(TopmostDrift::NormalWindowAbove(402))
+        );
+    }
+
+    #[test]
+    fn zorder_desktop_opt_out_committed_and_draft_preserves_cursor_topmost() {
+        let prof = open_both_enabled_profile("zorder-opt-out", false);
+
+        let mut t = Instant::now();
+        let mut ctrl = Controller::new(prof, test_displays(), (200, 200), t, true).unwrap();
+        let mut ui = Ui::new();
+        let mut tray = None;
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+
+        let d_hwnd = ctrl.desktop_sprite.as_ref().unwrap().hwnd().unwrap();
+        let c_hwnd = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap();
+
+        let mut ops = MockTopmostOps::new();
+        ops.set(
+            d_hwnd,
+            MockHwndState {
+                has_topmost_flag: false,
+                above: vec![make_above(501, "Notepad", false, true, false, false)],
+                ..MockHwndState::healthy()
+            },
+        );
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                has_topmost_flag: true,
+                above: vec![make_above(501, "Notepad", false, true, false, false)],
+                ..MockHwndState::healthy()
+            },
+        );
+
+        // Committed desktop top=false: desktop is Skipped (never promoted), cursor restores.
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Skipped,
+                TopmostCheckOutcome::Restored(TopmostDrift::NormalWindowAbove(501)),
+            )
+        );
+        assert!(!ops.inspects.contains(&(d_hwnd as usize)));
+        assert_eq!(
+            ops.restores,
+            vec![(c_hwnd as usize, native::TopmostRestoreAction::AssertTopmost)]
+        );
+
+        // Live draft enables desktop topmost=true: desktop now gets protected & recovers.
+        ops.inspects.clear();
+        ops.restores.clear();
+        let mut draft_on = ctrl.profile.settings.clone();
+        draft_on.topmost = true;
+        ctrl.handle_ui_action(Action::Draft(draft_on), &mut ui, &mut tray, t);
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Restored(TopmostDrift::TopmostFlagLost),
+                TopmostCheckOutcome::Healthy,
+            )
+        );
+        assert_eq!(
+            ops.restores,
+            vec![(d_hwnd as usize, native::TopmostRestoreAction::AssertTopmost)]
+        );
+
+        // Commit topmost=true, then live draft opts desktop back out to topmost=false.
+        let mut commit_on = ctrl.profile.settings.clone();
+        commit_on.topmost = true;
+        ctrl.handle_ui_action(Action::Apply(commit_on, true), &mut ui, &mut tray, t);
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+
+        let mut draft_off = ctrl.profile.settings.clone();
+        draft_off.topmost = false;
+        ctrl.handle_ui_action(Action::Draft(draft_off), &mut ui, &mut tray, t);
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+
+        ops.inspects.clear();
+        ops.restores.clear();
+        ops.set(
+            d_hwnd,
+            MockHwndState {
+                has_topmost_flag: false,
+                ..MockHwndState::healthy()
+            },
+        );
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                has_topmost_flag: false,
+                ..MockHwndState::healthy()
+            },
+        );
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Skipped,
+                TopmostCheckOutcome::Restored(TopmostDrift::TopmostFlagLost),
+            )
+        );
+        assert!(!ops.inspects.contains(&(d_hwnd as usize)));
+    }
+
+    #[test]
+    fn zorder_hidden_fullscreen_and_external_hide_or_minimize_recovery() {
+        let prof = open_both_enabled_profile("zorder-hidden-and-wind", true);
+        let displays = test_displays();
+        let mon_area = displays[0].area;
+        let mut t = Instant::now();
+        let mut ctrl = Controller::new(prof, displays, (200, 200), t, true).unwrap();
+        let mut ui = Ui::new();
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+
+        let d_hwnd = ctrl.desktop_sprite.as_ref().unwrap().hwnd().unwrap();
+        let c_hwnd = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap();
+        let mut ops = MockTopmostOps::new();
+        ops.set(
+            d_hwnd,
+            MockHwndState {
+                visible: false,
+                has_topmost_flag: false,
+                ..MockHwndState::healthy()
+            },
+        );
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                visible: false,
+                has_topmost_flag: false,
+                ..MockHwndState::healthy()
+            },
+        );
+
+        // Fullscreen hide: both overlays intentionally hidden -> Skipped, zero OS calls.
+        ctrl.check_fullscreen(Some(mon_area));
+        assert!(ctrl.desktop_hidden_fs);
+        assert!(ctrl.cursor_hidden_fs);
+        assert!(!ctrl.desktop_sprite.as_ref().unwrap().is_visible());
+        assert!(!ctrl.cursor_sprite.as_ref().unwrap().is_visible());
+
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (TopmostCheckOutcome::Skipped, TopmostCheckOutcome::Skipped)
+        );
+        assert!(ops.inspects.is_empty());
+        assert!(ops.restores.is_empty());
+        assert!(!ctrl.desktop_sprite.as_ref().unwrap().is_visible());
+        assert!(!ctrl.cursor_sprite.as_ref().unwrap().is_visible());
+
+        // Fullscreen exit: tick re-shows both sprites; guard resumes protecting them.
+        ctrl.check_fullscreen(None);
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+        assert!(ctrl.desktop_sprite.as_ref().unwrap().is_visible());
+        assert!(ctrl.cursor_sprite.as_ref().unwrap().is_visible());
+
+        // Simulate Win+D external hide (desktop) & external minimize (cursor) while visible.
+        ops.set(
+            d_hwnd,
+            MockHwndState {
+                visible: false,
+                iconic: false,
+                has_topmost_flag: true,
+                ..MockHwndState::healthy()
+            },
+        );
+        ops.set(
+            c_hwnd,
+            MockHwndState {
+                visible: true,
+                iconic: true,
+                has_topmost_flag: true,
+                ..MockHwndState::healthy()
+            },
+        );
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            ctrl.maintain_zorder_with(t, &mut ops),
+            (
+                TopmostCheckOutcome::Restored(TopmostDrift::ExternallyHidden),
+                TopmostCheckOutcome::Restored(TopmostDrift::Minimized),
+            )
+        );
+        assert_eq!(
+            ops.restores,
+            vec![
+                (
+                    d_hwnd as usize,
+                    native::TopmostRestoreAction::ShowAndAssertTopmost
+                ),
+                (
+                    c_hwnd as usize,
+                    native::TopmostRestoreAction::ShowAndAssertTopmost
+                ),
+            ]
+        );
+        assert!(ctrl.force_desktop_redraw);
+        assert!(ctrl.force_cursor_redraw);
+    }
+
+    #[test]
+    fn win32_hidden_layered_window_zorder_and_style_preservation() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+            SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SW_HIDE, SW_SHOWMINNOACTIVE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+
+        let prof = open_both_enabled_profile("win32-hidden-zorder", true);
+        let mut t = Instant::now();
+        let mut ctrl = Controller::new(prof, test_displays(), (200, 200), t, true).unwrap();
+        let mut ui = Ui::new();
+        ctrl.tick(t, (200, 200), &mut ui).unwrap();
+
+        let sprite = ctrl.cursor_sprite.as_mut().unwrap();
+        let hwnd = sprite.hwnd().unwrap();
+        let mut rect_before = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(hwnd, &mut rect_before) }, 0);
+
+        let expected_styles =
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 } & expected_styles,
+            expected_styles
+        );
+
+        // 1. Strip WS_EX_TOPMOST on our own invisible (alpha=0) window only.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST,
+            0
+        );
+        assert_eq!(
+            native::classify_topmost_drift(&unsafe { native::inspect_topmost_win32(hwnd) }),
+            TopmostDrift::TopmostFlagLost
+        );
+
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        let mut win32_ops = Win32TopmostOps;
+        let outcome = sprite.maintain_zorder_with(t, true, &mut win32_ops);
+        assert!(matches!(
+            outcome,
+            TopmostCheckOutcome::Restored(TopmostDrift::TopmostFlagLost)
+                | TopmostCheckOutcome::Failed(_)
+        ));
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 } & expected_styles,
+            expected_styles
+        );
+        let mut rect_after = RECT::default();
+        assert_ne!(unsafe { GetWindowRect(hwnd, &mut rect_after) }, 0);
+        assert_eq!(
+            (
+                rect_after.left,
+                rect_after.top,
+                rect_after.right,
+                rect_after.bottom
+            ),
+            (
+                rect_before.left,
+                rect_before.top,
+                rect_before.right,
+                rect_before.bottom
+            )
+        );
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+
+        // 2. External hide (SW_HIDE) recovers visibility & topmost without activating.
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        assert_eq!(
+            native::classify_topmost_drift(&unsafe { native::inspect_topmost_win32(hwnd) }),
+            TopmostDrift::ExternallyHidden
+        );
+        sprite.request_zorder_check(t);
+        let _ = sprite.maintain_zorder_with(t, true, &mut win32_ops);
+        assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+        assert_ne!(
+            unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 } & WS_EX_TOPMOST,
+            0
+        );
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+
+        // 3. External minimize (SW_SHOWMINNOACTIVE) recovers without activating.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+        assert_ne!(unsafe { IsIconic(hwnd) }, 0);
+        assert_eq!(
+            native::classify_topmost_drift(&unsafe { native::inspect_topmost_win32(hwnd) }),
+            TopmostDrift::Minimized
+        );
+        sprite.request_zorder_check(t);
+        let _ = sprite.maintain_zorder_with(t, true, &mut win32_ops);
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+        assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+
+        // 4. Intentional hide must NEVER be re-shown by maintain_zorder_with.
+        sprite.hide();
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        t += crate::render::ZORDER_CHECK_INTERVAL;
+        assert_eq!(
+            sprite.maintain_zorder_with(t, true, &mut win32_ops),
+            TopmostCheckOutcome::Skipped
+        );
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
     }
 }

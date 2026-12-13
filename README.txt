@@ -1,4 +1,4 @@
-﻿GifWalker 1.0.0 - Windows x64
+﻿GifWalker 1.0.1 - Windows x64
 ================================
 
 GifWalker 讓 GIF 沿著工作列散步，或跟著滑鼠游標移動。
@@ -30,7 +30,7 @@ GifWalker 讓 GIF 沿著工作列散步，或跟著滑鼠游標移動。
 
 ------------------------------------------------------------
 
-GifWalker 1.0.0 - Windows x64
+GifWalker 1.0.1 - Windows x64
 ================================
 
 GifWalker walks a GIF along the taskbar or follows the mouse cursor.
