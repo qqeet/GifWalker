@@ -1,0 +1,11 @@
+/target/
+/dist/
+/tmp/
+*.pdb
+*.log
+*.tmp
+preview*.png
+test-result.txt
+self-test.txt
+.ai-handoff.md
+settings.json*
