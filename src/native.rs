@@ -18,7 +18,9 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{
-        LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        LibraryLoader::{
+            GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        },
         Threading::*,
     },
     UI::{
@@ -353,7 +355,7 @@ fn dwm_get_window_attribute() -> Option<DwmGetWindowAttributeFn> {
     static FN: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
         let name = wide("dwmapi.dll");
-        let module = LoadLibraryW(name.as_ptr());
+        let module = LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
             return None;
         }
