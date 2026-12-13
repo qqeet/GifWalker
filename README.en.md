@@ -1,12 +1,14 @@
 # GifWalker
 
-![GifWalker default pet illustration](docs/demo.gif)
+**A minimalist Windows desktop pet app that does just two things.**
 
-*The image above is illustrative artwork; the actual interface is Traditional Chinese only.*
-
-GifWalker 1.0.0 is a native Windows x64 desktop-pet app. It can walk a GIF along the taskbar or make a small companion follow the mouse cursor. The interface is in Traditional Chinese only. The app works only with local files, does not require an account, and does not upload any files.
+Let your favorite GIF walk along the taskbar or follow your cursor. No extra features. Just unzip and run.
 
 [繁體中文](README.md)
+
+![GifWalker default pet illustration](docs/demo.gif)
+
+*The image above is illustrative artwork; the actual interface is Traditional Chinese only, for Windows x64.*
 
 ## Features
 
