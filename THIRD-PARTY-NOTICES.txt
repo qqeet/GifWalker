@@ -1,4 +1,4 @@
-GifWalker 1.0.1
+GifWalker 1.0.2
 THIRD-PARTY NOTICES
 
 This product includes the third-party Rust crates listed below. The list was

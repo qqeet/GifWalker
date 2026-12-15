@@ -1,7 +1,7 @@
 //! Single UI thread, named instance objects, no global hooks or timer resolution changes.
 use crate::{
     bridge::Screen,
-    motion::{normalize_refresh_hz, Area, Display},
+    motion::{normalize_dpi, normalize_refresh_hz, Area, Display, DEFAULT_DPI},
     overlay::{HighResTimer, LayeredWindow},
 };
 use std::{
@@ -52,6 +52,13 @@ fn area(r: RECT) -> Area {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RawDisplay {
+    is_primary: bool,
+    display: Display,
+    queried_dpi: Option<(u32, u32)>,
+}
+
 unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -68,22 +75,23 @@ unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARA
     } else {
         60
     };
-    let mut dpi_x = 96u32;
-    let mut dpi_y = 96u32;
-    if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0
-        || dpi_x == 0
-        || dpi_y == 0
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let queried_dpi = if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+        && dpi_x > 0
+        && dpi_y > 0
     {
-        dpi_x = 96;
-        dpi_y = 96;
-    }
+        Some((dpi_x, dpi_y))
+    } else {
+        None
+    };
     let main = info.monitorInfo.dwFlags & 1 != 0;
     let rect = area(info.monitorInfo.rcMonitor);
     let work = area(info.monitorInfo.rcWork);
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return 1;
     }
-    let devices = &mut *(data as *mut Vec<(bool, Display)>);
+    let devices = &mut *(data as *mut Vec<RawDisplay>);
     let id = as_string(&info.szDevice);
     let label = format!(
         "{}{} × {}　{} Hz",
@@ -104,15 +112,50 @@ unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARA
         area: rect,
         work,
         hz,
-        dpi_x,
-        dpi_y,
+        dpi_x: DEFAULT_DPI,
+        dpi_y: DEFAULT_DPI,
     };
-    devices.push((main, item));
+    devices.push(RawDisplay {
+        is_primary: main,
+        display: item,
+        queried_dpi,
+    });
     1
 }
 
+fn finalize_displays(mut raw: Vec<RawDisplay>) -> Result<Vec<Display>, String> {
+    if raw.is_empty() {
+        return Err("無法取得目前螢幕".into());
+    }
+    raw.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.display.area.left.cmp(&b.display.area.left))
+            .then_with(|| a.display.area.top.cmp(&b.display.area.top))
+    });
+    let primary_dpi = raw[0]
+        .queried_dpi
+        .map(|(x, y)| (normalize_dpi(x), normalize_dpi(y)))
+        .unwrap_or((DEFAULT_DPI, DEFAULT_DPI));
+    let list: Vec<Display> = raw
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut item)| {
+            let (dpi_x, dpi_y) = item
+                .queried_dpi
+                .map(|(x, y)| (normalize_dpi(x), normalize_dpi(y)))
+                .unwrap_or(primary_dpi);
+            item.display.dpi_x = dpi_x;
+            item.display.dpi_y = dpi_y;
+            item.display.info.label = format!("螢幕 {}　{}", index + 1, item.display.info.label);
+            item.display
+        })
+        .collect();
+    Ok(list)
+}
+
 pub fn displays() -> Result<Vec<Display>, String> {
-    let mut raw: Vec<(bool, Display)> = Vec::new();
+    let mut raw: Vec<RawDisplay> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
             null_mut(),
@@ -121,19 +164,31 @@ pub fn displays() -> Result<Vec<Display>, String> {
             &mut raw as *mut _ as isize,
         );
     }
-    if raw.is_empty() {
-        return Err("無法取得目前螢幕".into());
+    finalize_displays(raw)
+}
+
+/// Resolves the Win32 monitor device name and bounds currently hosting `hwnd`.
+///
+/// # Safety
+/// `hwnd` must be null or a valid Win32 window handle.
+pub(crate) unsafe fn monitor_for_hwnd(hwnd: HWND) -> Option<(String, Area)> {
+    if hwnd.is_null() {
+        return None;
     }
-    raw.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.area.left.cmp(&b.1.area.left))
-            .then_with(|| a.1.area.top.cmp(&b.1.area.top))
-    });
-    let mut list: Vec<Display> = raw.into_iter().map(|(_, d)| d).collect();
-    for (index, display) in list.iter_mut().enumerate() {
-        display.info.label = format!("螢幕 {}　{}", index + 1, display.info.label);
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if mon.is_null() {
+        return None;
     }
-    Ok(list)
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(mon, &mut info.monitorInfo) == 0 {
+        return None;
+    }
+    let rect = area(info.monitorInfo.rcMonitor);
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return None;
+    }
+    Some((as_string(&info.szDevice), rect))
 }
 
 fn is_ignored_shell_class(class: &str) -> bool {
@@ -284,6 +339,7 @@ impl Drop for Instance {
 pub enum Event {
     Open,
     Displays,
+    OverlayDpi { hwnd: usize, dpi_x: u32, dpi_y: u32 },
     Quit,
     Drop(Option<PathBuf>),
 }
@@ -332,6 +388,16 @@ pub(crate) unsafe fn overlay_event(h: HWND, msg: u32, w: WPARAM) -> Option<LRESU
             if !click_through {
                 emit(Event::Drop(path));
             }
+            Some(0)
+        }
+        WM_DPICHANGED => {
+            let dpi_x = (w & 0xffff) as u32;
+            let dpi_y = ((w >> 16) & 0xffff) as u32;
+            emit(Event::OverlayDpi {
+                hwnd: h as usize,
+                dpi_x,
+                dpi_y,
+            });
             Some(0)
         }
         WM_CLOSE => Some(0),
@@ -715,4 +781,95 @@ pub fn recycle_path(path: &Path) -> bool {
         lpszProgressTitle: null(),
     };
     unsafe { SHFileOperationW(&mut op) == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_display(
+        id: &str,
+        left: i32,
+        width: i32,
+        is_primary: bool,
+        queried_dpi: Option<(u32, u32)>,
+    ) -> RawDisplay {
+        let rect = Area {
+            left,
+            top: 0,
+            right: left + width,
+            bottom: 1080,
+        };
+        RawDisplay {
+            is_primary,
+            display: Display {
+                info: Screen {
+                    id: id.into(),
+                    label: format!(
+                        "{}{} × 1080　60 Hz",
+                        if is_primary { "主螢幕　" } else { "" },
+                        width
+                    ),
+                    left: rect.left,
+                    right: rect.right,
+                    top: rect.top,
+                    bottom: rect.bottom,
+                },
+                area: rect,
+                work: rect,
+                hz: 60,
+                dpi_x: DEFAULT_DPI,
+                dpi_y: DEFAULT_DPI,
+            },
+            queried_dpi,
+        }
+    }
+
+    #[test]
+    fn secondary_dpi_query_failure_inherits_primary_dpi_and_preserves_primary_selection() {
+        // Secondary at negative origin enumerated first with failed DPI query; primary at 144 DPI.
+        let list = finalize_displays(vec![
+            raw_display(r"\\.\DISPLAY2", -1920, 1920, false, None),
+            raw_display(r"\\.\DISPLAY3", 3840, 1920, false, Some((192, 192))),
+            raw_display(r"\\.\DISPLAY1", 0, 3840, true, Some((144, 144))),
+        ])
+        .unwrap();
+
+        assert_eq!(list[0].info.id, r"\\.\DISPLAY1");
+        assert!(list[0].info.label.contains("主螢幕"));
+        assert_eq!((list[0].dpi_x, list[0].dpi_y), (144, 144));
+
+        // Failing secondary inherits primary DPI (144, 144), avoiding false scaling to 96.
+        assert_eq!(list[1].info.id, r"\\.\DISPLAY2");
+        assert_eq!((list[1].dpi_x, list[1].dpi_y), (144, 144));
+
+        // Secondary with valid query keeps its own DPI.
+        assert_eq!(list[2].info.id, r"\\.\DISPLAY3");
+        assert_eq!((list[2].dpi_x, list[2].dpi_y), (192, 192));
+
+        // Anisotropic primary DPI is inherited accurately by failing secondary.
+        let aniso = finalize_displays(vec![
+            raw_display(r"\\.\DISPLAY1", 0, 1920, true, Some((120, 144))),
+            raw_display(r"\\.\DISPLAY2", 1920, 1920, false, None),
+        ])
+        .unwrap();
+        assert_eq!((aniso[1].dpi_x, aniso[1].dpi_y), (120, 144));
+
+        // If primary itself fails query, primary falls back to 96 and failing secondary matches 96.
+        let pri_fail = finalize_displays(vec![
+            raw_display(r"\\.\DISPLAY1", 0, 1920, true, None),
+            raw_display(r"\\.\DISPLAY2", 1920, 1920, false, None),
+            raw_display(r"\\.\DISPLAY3", 3840, 1920, false, Some((144, 144))),
+        ])
+        .unwrap();
+        assert_eq!(
+            (pri_fail[0].dpi_x, pri_fail[0].dpi_y),
+            (DEFAULT_DPI, DEFAULT_DPI)
+        );
+        assert_eq!(
+            (pri_fail[1].dpi_x, pri_fail[1].dpi_y),
+            (DEFAULT_DPI, DEFAULT_DPI)
+        );
+        assert_eq!((pri_fail[2].dpi_x, pri_fail[2].dpi_y), (144, 144));
+    }
 }

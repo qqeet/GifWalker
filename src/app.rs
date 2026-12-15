@@ -75,12 +75,39 @@ impl Controller {
         now: Instant,
         opacity_zero: bool,
     ) -> Result<Self, String> {
+        Self::new_with_cache_budget(
+            profile,
+            displays,
+            cursor_init,
+            now,
+            opacity_zero,
+            crate::gif_decode::MAX_CACHE_BYTES,
+        )
+    }
+
+    pub(crate) fn new_with_cache_budget(
+        profile: Profile,
+        displays: Vec<Display>,
+        cursor_init: (i32, i32),
+        now: Instant,
+        opacity_zero: bool,
+        cache_budget: usize,
+    ) -> Result<Self, String> {
         if displays.is_empty() {
             return Err("無法取得目前螢幕".into());
         }
-        let desktop_slot = Slot::new(&profile, Role::Desktop)?;
-        let cursor_slot = Slot::new(&profile, Role::Cursor)?;
-        let follower = Follower::new(cursor_init, &profile.settings, now);
+        let primary = motion::primary(&displays);
+        let desktop_mon = motion::selected(&displays, &profile.settings);
+        let desktop_h = motion::scaled_desktop_height_px(&profile.settings, desktop_mon, primary);
+        let cursor_mon = motion::under(&displays, cursor_init);
+        let cursor_h = motion::scaled_cursor_height_px(&profile.settings, cursor_mon, primary);
+        let cursor_offset = motion::scaled_cursor_offset_px(&profile.settings, cursor_mon, primary);
+        let desktop_slot =
+            Slot::new_with_height_and_budget(&profile, Role::Desktop, desktop_h, cache_budget)?;
+        let cursor_slot =
+            Slot::new_with_height_and_budget(&profile, Role::Cursor, cursor_h, cache_budget)?;
+        let follower =
+            Follower::new_with_offset(cursor_init, cursor_offset, &profile.settings, now);
         let startup_sync: Option<StartupSyncFn> = if opacity_zero {
             None
         } else {
@@ -121,6 +148,104 @@ impl Controller {
 
     pub fn screens(&self) -> Vec<Screen> {
         self.displays.iter().map(|d| d.info.clone()).collect()
+    }
+
+    fn primary_display(&self) -> &Display {
+        motion::primary(&self.displays)
+    }
+
+    fn desktop_target_height(&self, settings: &Settings) -> u32 {
+        let target = motion::selected(&self.displays, settings);
+        motion::scaled_desktop_height_px(settings, target, self.primary_display())
+    }
+
+    fn cursor_target_height(&self, settings: &Settings, cursor_pt: (i32, i32)) -> u32 {
+        let target = motion::under(&self.displays, cursor_pt);
+        motion::scaled_cursor_height_px(settings, target, self.primary_display())
+    }
+
+    fn target_height(&self, settings: &Settings, role: Role) -> u32 {
+        match role {
+            Role::Desktop => self.desktop_target_height(settings),
+            Role::Cursor => self.cursor_target_height(settings, self.last_cursor),
+        }
+    }
+
+    fn committed_target_height(&self, role: Role) -> u32 {
+        self.target_height(&self.profile.settings, role)
+    }
+
+    fn committed_reference_height(&self, role: Role) -> u32 {
+        media::height(&self.profile.settings, role).max(1)
+    }
+
+    fn ensure_committed_slot(&mut self, role: Role) {
+        let idx = media::index(role);
+        let desired_h = self.committed_target_height(role);
+        let ref_h = self.committed_reference_height(role);
+        self.slots[idx].ensure_committed_with_reference(desired_h, ref_h);
+    }
+
+    fn desktop_layout(&self, settings: &Settings, aspect: f64) -> motion::Layout {
+        let target = motion::selected(&self.displays, settings);
+        motion::desktop_for_display(target, self.primary_display(), settings, aspect)
+    }
+
+    fn overlay_display(&self, sprite: &Sprite) -> Option<&Display> {
+        let pose = sprite.pose()?;
+        let rect = Area {
+            left: pose.pos.0,
+            top: pose.pos.1,
+            right: pose.pos.0.saturating_add(pose.size.0.max(1) as i32),
+            bottom: pose.pos.1.saturating_add(pose.visible.max(1) as i32),
+        };
+        let best = motion::under_rect(&self.displays, rect);
+        let best_overlap = rect.intersection_area(best.area);
+        if best_overlap > 0 {
+            if let Some(hwnd) = sprite.hwnd() {
+                if let Some((dev_id, mon_area)) = unsafe { native::monitor_for_hwnd(hwnd) } {
+                    if let Some(matched) = self
+                        .displays
+                        .iter()
+                        .find(|d| d.info.id.eq_ignore_ascii_case(&dev_id) && d.area == mon_area)
+                    {
+                        if rect.intersection_area(matched.area) == best_overlap {
+                            return Some(matched);
+                        }
+                    }
+                }
+            }
+        }
+        Some(best)
+    }
+
+    pub fn overlay_dpi_stale(&self, hwnd: usize, dpi_x: u32, dpi_y: u32) -> bool {
+        if dpi_x == 0 || dpi_y == 0 {
+            return false;
+        }
+        let sprite = if self
+            .desktop_sprite
+            .as_ref()
+            .and_then(Sprite::hwnd)
+            .is_some_and(|h| h as usize == hwnd)
+        {
+            self.desktop_sprite.as_ref()
+        } else if self
+            .cursor_sprite
+            .as_ref()
+            .and_then(Sprite::hwnd)
+            .is_some_and(|h| h as usize == hwnd)
+        {
+            self.cursor_sprite.as_ref()
+        } else {
+            None
+        };
+        sprite
+            .and_then(|s| self.overlay_display(s))
+            .is_some_and(|d| {
+                d.effective_dpi_x() != motion::normalize_dpi(dpi_x)
+                    || d.effective_dpi_y() != motion::normalize_dpi(dpi_y)
+            })
     }
 
     pub fn effective_desktop_settings(&self) -> &Settings {
@@ -174,7 +299,14 @@ impl Controller {
             if self.cursor_sprite.is_none() {
                 let media = self.effective_cursor_media().clone();
                 let sprite = self.new_sprite(&media, now);
-                self.follower.reset(self.last_cursor, &cursor_cfg, now);
+                let cursor_mon = motion::under(&self.displays, self.last_cursor);
+                let offset = motion::scaled_cursor_offset_px(
+                    &cursor_cfg,
+                    cursor_mon,
+                    self.primary_display(),
+                );
+                self.follower
+                    .reset_with_offset(self.last_cursor, offset, &cursor_cfg, now);
                 self.cursor_sprite = Some(sprite);
             }
             self.force_cursor_redraw = true;
@@ -234,8 +366,7 @@ impl Controller {
             for role in ROLES {
                 let idx = media::index(role);
                 self.slots[idx].revert();
-                let committed_h = media::height(&self.profile.settings, role);
-                self.slots[idx].ensure_committed(committed_h);
+                self.ensure_committed_slot(role);
             }
         }
         self.draft = Some(self.profile.settings.clone());
@@ -383,11 +514,17 @@ impl Controller {
             }
             Action::Select(role, path, immediate_drop) => {
                 let idx = media::index(role);
-                let target_h = if immediate_drop {
-                    media::height(&self.profile.settings, role)
+                let (target_h, ref_h) = if immediate_drop {
+                    (
+                        self.committed_target_height(role),
+                        self.committed_reference_height(role),
+                    )
                 } else {
                     let active_settings = self.draft.as_ref().unwrap_or(&self.profile.settings);
-                    media::height(active_settings, role)
+                    (
+                        self.target_height(active_settings, role),
+                        media::height(active_settings, role).max(1),
+                    )
                 };
                 let purpose = if immediate_drop {
                     self.pending_pick_epoch[idx] = None;
@@ -396,9 +533,12 @@ impl Controller {
                     self.pending_pick_epoch[idx] = Some(self.draft_epoch);
                     Purpose::Pick
                 };
-                self.slots[idx]
-                    .decoder
-                    .submit(Source::File(path), target_h, purpose);
+                self.slots[idx].decoder.submit_with_reference(
+                    Source::File(path),
+                    target_h,
+                    Some(ref_h),
+                    purpose,
+                );
                 self.emit_status(ui, MSG_LOADING);
             }
             Action::Reset(role) => {
@@ -407,11 +547,19 @@ impl Controller {
                 if matches!(self.slots[idx].decoder.waiting, Some(Purpose::Pick)) {
                     self.slots[idx].decoder.cancel();
                 }
-                let committed_h = media::height(&self.profile.settings, role);
-                self.slots[idx].ensure_committed(committed_h);
+                self.ensure_committed_slot(role);
                 let active_settings = self.draft.as_ref().unwrap_or(&self.profile.settings);
-                let target_h = media::height(active_settings, role);
-                if let Ok(builtin) = Media::decode(&Source::Builtin, role, target_h, || false) {
+                let target_h = self.target_height(active_settings, role);
+                let ref_h = media::height(active_settings, role).max(1);
+                let budget = self.slots[idx].cache_budget();
+                if let Ok(builtin) = Media::decode_with_budget(
+                    &Source::Builtin,
+                    role,
+                    target_h,
+                    Some(ref_h),
+                    budget,
+                    || false,
+                ) {
                     self.slots[idx].staged = Some(Arc::new(builtin));
                     self.slots[idx].change = Change::Default;
                     if let Some(d) = self.draft.as_mut() {
@@ -452,23 +600,27 @@ impl Controller {
                             (Role::Cursor, cursor_change),
                         ] {
                             let idx = media::index(role);
-                            let desired_h = media::height(&self.profile.settings, role);
+                            let desired_h = self.committed_target_height(role);
+                            let ref_h = self.committed_reference_height(role);
+                            let budget = self.slots[idx].cache_budget();
                             match chg {
                                 Change::Keep => {}
                                 Change::Default => {
                                     let builtin = match self.slots[idx].staged.take() {
                                         Some(staged) if staged.requested == desired_h => staged,
-                                        fallback => {
-                                            Media::decode(&Source::Builtin, role, desired_h, || {
-                                                false
-                                            })
-                                            .map(Arc::new)
-                                            .unwrap_or_else(|_| {
-                                                fallback.unwrap_or_else(|| {
-                                                    self.slots[idx].saved.clone()
-                                                })
-                                            })
-                                        }
+                                        fallback => Media::decode_with_budget(
+                                            &Source::Builtin,
+                                            role,
+                                            desired_h,
+                                            Some(ref_h),
+                                            budget,
+                                            || false,
+                                        )
+                                        .map(Arc::new)
+                                        .unwrap_or_else(|_| {
+                                            fallback
+                                                .unwrap_or_else(|| self.slots[idx].saved.clone())
+                                        }),
                                     };
                                     self.slots[idx].commit_media(builtin);
                                 }
@@ -484,7 +636,7 @@ impl Controller {
                                     }
                                 }
                             }
-                            self.slots[idx].ensure_committed(desired_h);
+                            self.slots[idx].ensure_committed_with_reference(desired_h, ref_h);
                         }
 
                         if let Some(s) = self.desktop_sprite.as_mut() {
@@ -495,12 +647,8 @@ impl Controller {
                         }
 
                         // Clamp desktop walker to new bounds without resetting X or bouncing.
-                        let d = motion::selected(&self.displays, &self.profile.settings);
-                        let layout = motion::desktop(
-                            d,
-                            &self.profile.settings,
-                            self.slots[0].saved.aspect(),
-                        );
+                        let layout = self
+                            .desktop_layout(&self.profile.settings, self.slots[0].saved.aspect());
                         self.walker.clamp_to(layout);
 
                         if !self.profile.settings.cursor_hide_on_fullscreen {
@@ -586,15 +734,13 @@ impl Controller {
                 for role in ROLES {
                     let idx = media::index(role);
                     self.slots[idx].revert();
-                    let committed_h = media::height(&self.profile.settings, role);
-                    self.slots[idx].ensure_committed(committed_h);
+                    self.ensure_committed_slot(role);
                 }
                 self.draft = None;
                 self.clear_previews();
                 ui.close();
-                let d = motion::selected(&self.displays, &self.profile.settings);
                 let layout =
-                    motion::desktop(d, &self.profile.settings, self.slots[0].saved.aspect());
+                    self.desktop_layout(&self.profile.settings, self.slots[0].saved.aspect());
                 if self.paused {
                     if let Some(saved_x) = self.paused_walker_x.take() {
                         self.walker.set_x(saved_x, layout);
@@ -627,11 +773,15 @@ impl Controller {
         }
         match opt_path {
             Some(path) if media::path_ok(&path) && path.is_file() => {
-                let h = media::height(&self.profile.settings, Role::Desktop);
+                let h = self.committed_target_height(Role::Desktop);
+                let ref_h = self.committed_reference_height(Role::Desktop);
                 self.pending_pick_epoch[0] = None;
-                self.slots[0]
-                    .decoder
-                    .submit(Source::File(path), h, Purpose::Drop);
+                self.slots[0].decoder.submit_with_reference(
+                    Source::File(path),
+                    h,
+                    Some(ref_h),
+                    Purpose::Drop,
+                );
             }
             _ => {
                 self.emit_notice(ui, tray, MSG_DROP_INVALID, true);
@@ -647,12 +797,12 @@ impl Controller {
                 continue;
             };
             updated = true;
-            let committed_h = media::height(&self.profile.settings, role);
+            let committed_h = self.committed_target_height(role);
+            let committed_ref_h = self.committed_reference_height(role);
             match loaded.purpose {
                 Purpose::Initial | Purpose::Resize => match loaded.media {
                     Ok(media) => {
-                        if media::same_raw_bytes(&media.bytes, self.slots[idx].committed_bytes()) {
-                            self.slots[idx].saved = media;
+                        if self.slots[idx].accept_committed_media(media, committed_h) {
                             if ui.is_open() {
                                 if self.slots[idx].staged.is_none() {
                                     self.push_preview(
@@ -666,11 +816,9 @@ impl Controller {
                                 self.preview_clocks[idx] = None;
                             }
                             if role == Role::Desktop {
-                                let desktop_cfg = self.effective_desktop_settings();
-                                let d = motion::selected(&self.displays, desktop_cfg);
-                                let layout = motion::desktop(
-                                    d,
-                                    desktop_cfg,
+                                let desktop_cfg = self.effective_desktop_settings().clone();
+                                let layout = self.desktop_layout(
+                                    &desktop_cfg,
                                     self.effective_desktop_media().aspect(),
                                 );
                                 self.walker.clamp_to(layout);
@@ -679,19 +827,22 @@ impl Controller {
                                 self.force_cursor_redraw = true;
                             }
                         }
-                        self.slots[idx].ensure_committed(committed_h);
+                        self.slots[idx]
+                            .ensure_committed_with_reference(committed_h, committed_ref_h);
                     }
                     Err(_) => {
                         if let Source::Captured(bytes) = loaded.source {
                             self.slots[idx].mark_committed_decode_failed(&bytes, loaded.requested);
                         }
-                        self.slots[idx].ensure_committed(committed_h);
+                        self.slots[idx]
+                            .ensure_committed_with_reference(committed_h, committed_ref_h);
                     }
                 },
                 Purpose::Pick => {
                     let epoch_ok = self.pending_pick_epoch[idx].take() == Some(self.draft_epoch);
                     if !epoch_ok {
-                        self.slots[idx].ensure_committed(committed_h);
+                        self.slots[idx]
+                            .ensure_committed_with_reference(committed_h, committed_ref_h);
                         continue;
                     }
                     match loaded.media {
@@ -716,11 +867,13 @@ impl Controller {
                                 Role::Desktop => self.force_desktop_redraw = true,
                                 Role::Cursor => self.force_cursor_redraw = true,
                             }
-                            self.slots[idx].ensure_committed(committed_h);
+                            self.slots[idx]
+                                .ensure_committed_with_reference(committed_h, committed_ref_h);
                         }
                         Err(err) => {
                             self.emit_notice(ui, tray, err, true);
-                            self.slots[idx].ensure_committed(committed_h);
+                            self.slots[idx]
+                                .ensure_committed_with_reference(committed_h, committed_ref_h);
                         }
                     }
                 }
@@ -739,8 +892,7 @@ impl Controller {
                         match self.profile.save(committed, d_chg, c_chg) {
                             Ok(()) => {
                                 self.slots[idx].commit_media(media);
-                                let desired_h = media::height(&self.profile.settings, role);
-                                self.slots[idx].ensure_committed(desired_h);
+                                self.ensure_committed_slot(role);
                                 let (orig, managed) = self.profile.settings.role_paths(role);
                                 let orig = orig.to_owned();
                                 let managed = managed.to_owned();
@@ -755,11 +907,9 @@ impl Controller {
                                 }
                                 self.emit_notice(ui, tray, MSG_DROP_APPLIED, false);
                                 if role == Role::Desktop {
-                                    let desktop_cfg = self.effective_desktop_settings();
-                                    let d = motion::selected(&self.displays, desktop_cfg);
-                                    let layout = motion::desktop(
-                                        d,
-                                        desktop_cfg,
+                                    let desktop_cfg = self.effective_desktop_settings().clone();
+                                    let layout = self.desktop_layout(
+                                        &desktop_cfg,
                                         self.effective_desktop_media().aspect(),
                                     );
                                     self.walker.clamp_to(layout);
@@ -770,13 +920,15 @@ impl Controller {
                             }
                             Err(err) => {
                                 self.emit_notice(ui, tray, &err, true);
-                                self.slots[idx].ensure_committed(committed_h);
+                                self.slots[idx]
+                                    .ensure_committed_with_reference(committed_h, committed_ref_h);
                             }
                         }
                     }
                     Err(err) => {
                         self.emit_notice(ui, tray, err, true);
-                        self.slots[idx].ensure_committed(committed_h);
+                        self.slots[idx]
+                            .ensure_committed_with_reference(committed_h, committed_ref_h);
                     }
                 },
             }
@@ -791,10 +943,12 @@ impl Controller {
         self.displays = next_displays;
         let screens = self.screens();
         ui.screens(&screens);
-        let desktop_cfg = self.effective_desktop_settings();
-        let d = motion::selected(&self.displays, desktop_cfg);
-        let layout = motion::desktop(d, desktop_cfg, self.effective_desktop_media().aspect());
+        let desktop_cfg = self.effective_desktop_settings().clone();
+        let layout = self.desktop_layout(&desktop_cfg, self.effective_desktop_media().aspect());
         self.walker.clamp_to(layout);
+        for role in ROLES {
+            self.ensure_committed_slot(role);
+        }
         let now = Instant::now();
         if let Some(s) = self.desktop_sprite.as_mut() {
             s.resume_from_failure(now);
@@ -905,8 +1059,7 @@ impl Controller {
                 if should_step {
                     self.force_desktop_redraw = false;
                     let media = self.effective_desktop_media().clone();
-                    let d = motion::selected(&self.displays, &desktop_cfg);
-                    let layout = motion::desktop(d, &desktop_cfg, media.aspect());
+                    let layout = self.desktop_layout(&desktop_cfg, media.aspect());
                     if let Some(sprite) = self.desktop_sprite.as_mut() {
                         let dt = sprite.delta(now);
                         let (x, flip) = self.walker.step(layout, &desktop_cfg, dt, self.paused);
@@ -946,22 +1099,30 @@ impl Controller {
                     || self.cursor_sprite.as_ref().is_some_and(|s| now >= s.next);
                 if should_step {
                     self.force_cursor_redraw = false;
+                    let (mon_hz, cursor_h, cursor_offset, committed_cursor_h) = {
+                        let mon = motion::under(&self.displays, cursor_pt);
+                        let primary = self.primary_display();
+                        (
+                            mon.hz,
+                            motion::scaled_cursor_height_px(&cursor_cfg, mon, primary),
+                            motion::scaled_cursor_offset_px(&cursor_cfg, mon, primary),
+                            motion::scaled_cursor_height_px(&self.profile.settings, mon, primary),
+                        )
+                    };
+                    let cursor_ref_h = self.committed_reference_height(Role::Cursor);
+                    self.slots[1].ensure_committed_with_reference(committed_cursor_h, cursor_ref_h);
                     let media = self.effective_cursor_media().clone();
-                    let mon = motion::under(&self.displays, cursor_pt);
-                    let (w, h) = motion::fit(
-                        media.aspect(),
-                        cursor_cfg.cursor_size_px.clamp(16, 256) as u32,
-                        CURSOR_MAX_WIDTH_PX,
-                    );
+                    let (w, h) = motion::fit(media.aspect(), cursor_h, CURSOR_MAX_WIDTH_PX);
                     if let Some(sprite) = self.cursor_sprite.as_mut() {
                         let dt = sprite.delta(now);
                         let next_gif_due = sprite.next_gif_due();
-                        let (pos, flip, interval) = self.follower.step_with_gif_due(
+                        let (pos, flip, interval) = self.follower.step_with_offset_and_gif_due(
                             cursor_pt,
+                            cursor_offset,
                             &cursor_cfg,
                             dt,
                             now,
-                            mon.hz,
+                            mon_hz,
                             next_gif_due,
                         );
                         let pose = Pose {
@@ -1139,12 +1300,16 @@ pub fn run(open_settings_immediately: bool) -> i32 {
 
         let now = Instant::now();
 
+        let mut need_display_refresh = false;
         for ev in native::events() {
             match ev {
                 Event::Open => ctrl.open_settings(&mut ui, now),
                 Event::Displays => {
-                    if let Ok(next) = native::displays() {
-                        ctrl.refresh_displays(next, &mut ui);
+                    need_display_refresh = true;
+                }
+                Event::OverlayDpi { hwnd, dpi_x, dpi_y } => {
+                    if ctrl.overlay_dpi_stale(hwnd, dpi_x, dpi_y) {
+                        need_display_refresh = true;
                     }
                 }
                 Event::Drop(opt) => ctrl.handle_desktop_drop(opt, &mut ui, &tray),
@@ -1156,6 +1321,11 @@ pub fn run(open_settings_immediately: bool) -> i32 {
         }
         if !running {
             break;
+        }
+        if need_display_refresh {
+            if let Ok(next) = native::displays() {
+                ctrl.refresh_displays(next, &mut ui);
+            }
         }
 
         if let Some(t) = tray.as_mut() {
@@ -3370,5 +3540,649 @@ mod tests {
             TopmostCheckOutcome::Skipped
         );
         assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+    }
+
+    fn make_dpi_display(id: &str, area: Area, work_bottom: i32, dpi: u32, hz: u32) -> Display {
+        Display {
+            info: Screen {
+                id: id.into(),
+                label: id.into(),
+                left: area.left,
+                top: area.top,
+                right: area.right,
+                bottom: area.bottom,
+            },
+            area,
+            work: Area {
+                left: area.left,
+                top: area.top,
+                right: area.right,
+                bottom: work_bottom,
+            },
+            hz,
+            dpi_x: dpi,
+            dpi_y: dpi,
+        }
+    }
+
+    #[test]
+    fn dpi_auto_scaling_desktop_and_cursor_crossing_live_changes_and_no_drift() {
+        let root = test_dir("dpi-auto-scaling");
+        let prof_dir = root.join("profile");
+        let anim_gif = make_anim_gif(40, 40, 2, 10); // 1:1 aspect, 100ms per frame
+
+        let displays = vec![
+            make_dpi_display(
+                r"\\.\DISPLAY1",
+                Area {
+                    left: 0,
+                    top: 0,
+                    right: 3840,
+                    bottom: 2160,
+                },
+                2100,
+                144,
+                144,
+            ),
+            make_dpi_display(
+                r"\\.\DISPLAY2",
+                Area {
+                    left: -1920,
+                    top: 0,
+                    right: 0,
+                    bottom: 1080,
+                },
+                1040,
+                96,
+                60,
+            ),
+            make_dpi_display(
+                r"\\.\DISPLAY3",
+                Area {
+                    left: 3840,
+                    top: 0,
+                    right: 5760,
+                    bottom: 1080,
+                },
+                1040,
+                192,
+                240,
+            ),
+        ];
+
+        let mut prof = Profile::open_in_place(&prof_dir).unwrap();
+        let initial = Settings {
+            desktop_enabled: true,
+            cursor_enabled: true,
+            original_facing: crate::profile::SourceFacing::Left,
+            size_px: 270,
+            speed_px_per_sec: 60.0,
+            mode: crate::profile::WalkMode::Taskbar,
+            vertical_offset_px: 38,
+            clip_at_taskbar: true,
+            custom_left_px: 0,
+            custom_right_px: 3837,
+            custom_baseline_y_px: 2090,
+            screen_id: r"\\.\DISPLAY1".into(),
+            click_through: true,
+            topmost: true,
+            start_with_windows: false,
+            cursor_original_facing: crate::profile::SourceFacing::Right,
+            cursor_size_px: 124,
+            cursor_offset_x_px: -40,
+            cursor_offset_y_px: 22,
+            cursor_follow_mode: crate::profile::CursorFollowMode::Instant,
+            cursor_lag_ms: 80,
+            cursor_facing_mode: crate::profile::CursorFacingMode::Fixed,
+            cursor_hide_on_fullscreen: true,
+            ..Settings::default()
+        };
+        prof.save(
+            initial.clone(),
+            Change::Import(root.join("desk.gif"), anim_gif.clone()),
+            Change::Import(root.join("cur.gif"), anim_gif),
+        )
+        .unwrap();
+
+        let mut t = Instant::now();
+        let mut ctrl = Controller::new(prof, displays.clone(), (1000, 500), t, true).unwrap();
+        let mut ui = Ui::new();
+        let mut tray = None;
+        drain_decoders(&mut ctrl, &mut ui);
+        ctrl.tick(t, (1000, 500), &mut ui).unwrap();
+
+        // 1. Primary monitor (144 DPI == reference): exact physical sizes & offsets.
+        let d_pri = ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(d_pri.size, (270, 270));
+        assert_eq!(d_pri.visible, 232);
+        assert_eq!(d_pri.pos.1, 2100 - 270 + 38);
+        assert!(d_pri.flip); // traveling right with SourceFacing::Left
+        assert_eq!(ctrl.slots[0].saved.requested, 270);
+
+        let c_pri = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(c_pri.size, (124, 124));
+        assert_eq!(c_pri.pos, (960, 522));
+        assert!(!c_pri.flip);
+        assert_eq!(ctrl.slots[1].saved.requested, 124);
+
+        // 2. Desktop switched to secondary (96 DPI, negative origin): draft preview + apply keeps settings unscaled.
+        let mut draft = ctrl.profile.settings.clone();
+        draft.screen_id = r"\\.\DISPLAY2".into();
+        ctrl.handle_ui_action(Action::Draft(draft.clone()), &mut ui, &mut tray, t);
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (1000, 500), &mut ui).unwrap();
+        let d_draft_sec = ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(d_draft_sec.size, (180, 180));
+        assert_eq!(d_draft_sec.visible, 155);
+        assert_eq!(d_draft_sec.pos.1, 1040 - 180 + 25);
+        assert!(d_draft_sec.pos.0 < 0);
+
+        // Existing speed (60 px/s) is preserved without DPI scaling.
+        let x_before = ctrl.walker.x();
+        t += Duration::from_millis(50);
+        ctrl.tick(t, (1000, 500), &mut ui).unwrap();
+        let moved = (ctrl.walker.x() - x_before).abs();
+        assert!(
+            (moved - 3.0).abs() < 0.25,
+            "expected unscaled 60px/s -> ~3px in 50ms, got {moved}"
+        );
+
+        ctrl.handle_ui_action(Action::Apply(draft, true), &mut ui, &mut tray, t);
+        drain_decoders(&mut ctrl, &mut ui);
+        assert_eq!(ctrl.slots[0].saved.requested, 180);
+        assert_eq!(ctrl.slots[0].saved.animation.height, 180);
+
+        // Settings never mutated or written back with scaled values.
+        let reloaded = Profile::open_in_place(&prof_dir).unwrap();
+        assert_eq!(reloaded.settings.size_px, 270);
+        assert_eq!(reloaded.settings.vertical_offset_px, 38);
+        assert_eq!(reloaded.settings.cursor_size_px, 124);
+        assert_eq!(reloaded.settings.cursor_offset_x_px, -40);
+        assert_eq!(reloaded.settings.cursor_offset_y_px, 22);
+
+        // 3. Cursor crosses both ways across 144 -> 96 -> 192 -> 144 -> 96 -> 144 without drift or re-decoding.
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (-500, 300), &mut ui).unwrap();
+        let c_sec = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(c_sec.size, (83, 83));
+        assert_eq!(c_sec.pos, (-527, 315));
+        drain_decoders(&mut ctrl, &mut ui);
+        assert_eq!(ctrl.slots[1].saved.requested, 83);
+        assert_eq!(ctrl.slots[1].saved.animation.height, 83);
+
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (4500, 300), &mut ui).unwrap();
+        let c_ter = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(c_ter.size, (165, 165));
+        assert_eq!(c_ter.pos, (4447, 329));
+        drain_decoders(&mut ctrl, &mut ui);
+        assert_eq!(ctrl.slots[1].saved.requested, 165);
+        assert_eq!(ctrl.slots[1].saved.animation.height, 165);
+
+        // Warmed cache: repeated crossings must NOT decode again, must NOT drift, and must preserve animation cadence.
+        let warmed_gen = ctrl.slots[1].decoder.generation();
+        let start_frame = ctrl.cursor_sprite.as_ref().unwrap().frame_index();
+        for (pt, expected_h, expected_pos) in [
+            ((1000, 500), 124u32, (960, 522)),
+            ((-500, 300), 83u32, (-527, 315)),
+            ((4500, 300), 165u32, (4447, 329)),
+            ((1000, 500), 124u32, (960, 522)),
+            ((-500, 300), 83u32, (-527, 315)),
+            ((1000, 500), 124u32, (960, 522)),
+        ] {
+            t += Duration::from_millis(20);
+            ctrl.tick(t, pt, &mut ui).unwrap();
+            let p = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+            assert_eq!(p.size, (expected_h, expected_h));
+            assert_eq!(p.pos, expected_pos);
+            assert_eq!(ctrl.slots[1].saved.requested, expected_h);
+            assert!(!ctrl.slots[1].decoder.is_waiting());
+        }
+        assert_eq!(
+            ctrl.slots[1].decoder.generation(),
+            warmed_gen,
+            "repeated crossings across warmed monitors should hit cache without re-decoding"
+        );
+        // 6 * 20ms = 120ms elapsed (> 100ms frame delay) -> animation advanced rather than resetting on crossing.
+        assert_ne!(
+            ctrl.cursor_sprite.as_ref().unwrap().frame_index(),
+            start_frame,
+            "animation frame should advance cleanly across monitor crossings"
+        );
+
+        // Moving on same secondary monitor within a single animation frame uses move_to fast path.
+        if let Some(due) = ctrl.cursor_sprite.as_ref().unwrap().next_gif_due() {
+            t = t.max(due) + Duration::from_millis(1);
+        } else {
+            t += Duration::from_millis(20);
+        }
+        ctrl.tick(t, (-500, 300), &mut ui).unwrap();
+        ctrl.cursor_sprite.as_mut().unwrap().reset_window_counters();
+        for dx in [10, 20, 30] {
+            t += Duration::from_millis(17);
+            ctrl.tick(t, (-500 + dx, 300), &mut ui).unwrap();
+        }
+        let (presents, moves) = ctrl.cursor_sprite.as_ref().unwrap().window_counters();
+        assert_eq!(presents, 0, "moving on same monitor should not re-present");
+        assert_eq!(moves, 3);
+
+        // High refresh (240 Hz on DISPLAY3) and idle grace (>150ms) preserved.
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (4500, 300), &mut ui).unwrap();
+        assert!(!ctrl.follower.is_idle());
+        let active_wake = ctrl.cursor_sprite.as_ref().unwrap().next.duration_since(t);
+        assert!(
+            active_wake <= Duration::from_millis(6),
+            "expected ~4.17ms 240Hz active interval, got {active_wake:?}"
+        );
+        t += Duration::from_millis(200);
+        ctrl.tick(t, (4500, 300), &mut ui).unwrap();
+        assert!(ctrl.follower.is_idle());
+
+        // 4. overlay_dpi_stale avoids redundant display refreshes on known DPI and catches live DPI changes.
+        let desk_hwnd = ctrl.desktop_sprite.as_ref().unwrap().hwnd().unwrap() as usize;
+        let cur_hwnd = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap() as usize;
+        assert!(!ctrl.overlay_dpi_stale(desk_hwnd, 96, 96));
+        assert!(ctrl.overlay_dpi_stale(desk_hwnd, 120, 120));
+        assert!(!ctrl.overlay_dpi_stale(cur_hwnd, 192, 192));
+        assert!(ctrl.overlay_dpi_stale(cur_hwnd, 144, 144));
+
+        // Live display DPI change on DISPLAY2 (96 -> 120 DPI) updates both desktop and cursor live.
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (-500, 300), &mut ui).unwrap();
+        let mut updated_displays = displays;
+        updated_displays[1].dpi_x = 120;
+        updated_displays[1].dpi_y = 120;
+        ctrl.refresh_displays(updated_displays, &mut ui);
+        drain_decoders(&mut ctrl, &mut ui);
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (-500, 300), &mut ui).unwrap();
+
+        let d_live = ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(d_live.size, (225, 225)); // round(270 * 120 / 144)
+        assert_eq!(d_live.visible, 225 - 32); // round(38 * 120 / 144) = 32
+        assert_eq!(d_live.pos.1, 1040 - 225 + 32);
+        assert_eq!(ctrl.slots[0].saved.requested, 225);
+
+        let c_live = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(c_live.size, (103, 103)); // round(124 * 120 / 144)
+        assert_eq!(c_live.pos, (-500 - 33, 300 + 18)); // round(-40*120/144)=-33, round(22*120/144)=18
+        assert_eq!(ctrl.slots[1].saved.requested, 103);
+
+        // Original settings remain completely untouched after live DPI changes.
+        assert_eq!(ctrl.profile.settings.size_px, 270);
+        assert_eq!(ctrl.profile.settings.vertical_offset_px, 38);
+        assert_eq!(ctrl.profile.settings.cursor_size_px, 124);
+        assert_eq!(ctrl.profile.settings.cursor_offset_x_px, -40);
+        assert_eq!(ctrl.profile.settings.cursor_offset_y_px, 22);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dpi_auto_scaling_smooth_cursor_and_same_dpi_monitors() {
+        let root = test_dir("dpi-smooth-and-same");
+        let prof_dir = root.join("profile");
+        let gif = make_solid_gif(32, 32, [40, 180, 120]);
+
+        // Two monitors with identical non-96 DPI (both 144 DPI) -> 1:1 exact, zero resize decode.
+        let same_dpi_displays = vec![
+            make_dpi_display(
+                r"\\.\DISPLAY1",
+                Area {
+                    left: 0,
+                    top: 0,
+                    right: 2560,
+                    bottom: 1440,
+                },
+                1400,
+                144,
+                144,
+            ),
+            make_dpi_display(
+                r"\\.\DISPLAY2",
+                Area {
+                    left: 2560,
+                    top: 0,
+                    right: 5120,
+                    bottom: 1440,
+                },
+                1400,
+                144,
+                144,
+            ),
+        ];
+
+        let mut prof = Profile::open_in_place(&prof_dir).unwrap();
+        let cfg = Settings {
+            desktop_enabled: true,
+            cursor_enabled: true,
+            size_px: 150,
+            vertical_offset_px: -20,
+            screen_id: r"\\.\DISPLAY2".into(),
+            cursor_size_px: 90,
+            cursor_offset_x_px: -30,
+            cursor_offset_y_px: 18,
+            cursor_follow_mode: crate::profile::CursorFollowMode::Smooth,
+            cursor_lag_ms: 40,
+            cursor_facing_mode: crate::profile::CursorFacingMode::FlipOnHorizontalMove,
+            cursor_original_facing: crate::profile::SourceFacing::Right,
+            ..Settings::default()
+        };
+        prof.save(
+            cfg,
+            Change::Import(root.join("d.gif"), gif.clone()),
+            Change::Import(root.join("c.gif"), gif),
+        )
+        .unwrap();
+
+        let mut t = Instant::now();
+        let mut ctrl =
+            Controller::new(prof, same_dpi_displays.clone(), (1000, 500), t, true).unwrap();
+        let mut ui = Ui::new();
+        drain_decoders(&mut ctrl, &mut ui);
+        ctrl.tick(t, (1000, 500), &mut ui).unwrap();
+
+        let d_same = ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(d_same.size, (150, 150));
+        assert_eq!(d_same.pos.1, 1400 - 150 - 20);
+        let gen_before = ctrl.slots[1].decoder.generation();
+
+        // Cross to second 144 DPI monitor and settle Smooth follower: exact 90px and (-30, 18), zero decode.
+        for _ in 0..20 {
+            t += Duration::from_millis(20);
+            ctrl.tick(t, (3000, 500), &mut ui).unwrap();
+        }
+        let c_same = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(c_same.size, (90, 90));
+        assert_eq!(c_same.pos, (2970, 518));
+        assert!(!c_same.flip); // moved right (+2000px) with SourceFacing::Right
+        assert_eq!(ctrl.slots[1].decoder.generation(), gen_before);
+
+        // Now change second monitor to 96 DPI (ratio 2/3): Smooth follower settles to scaled (-20, 12)
+        // and moving left flips facing cleanly.
+        let mut unequal = same_dpi_displays;
+        unequal[1].dpi_x = 96;
+        unequal[1].dpi_y = 96;
+        ctrl.refresh_displays(unequal, &mut ui);
+        drain_decoders(&mut ctrl, &mut ui);
+        for _ in 0..25 {
+            t += Duration::from_millis(20);
+            ctrl.tick(t, (2900, 500), &mut ui).unwrap();
+        }
+        let c_unequal = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(c_unequal.size, (60, 60));
+        assert_eq!(c_unequal.pos, (2900 - 20, 500 + 12));
+        assert!(c_unequal.flip); // moved left (-100px) with SourceFacing::Right
+
+        // Cross back to primary (144 DPI) and settle: returns to exact 90px and (-30, 18).
+        for _ in 0..25 {
+            t += Duration::from_millis(20);
+            ctrl.tick(t, (1000, 500), &mut ui).unwrap();
+        }
+        let c_back = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        assert_eq!(c_back.size, (90, 90));
+        assert_eq!(c_back.pos, (1000 - 30, 500 + 18));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_scaled_gif_startup_imports_and_both_roles_retain_render_size_without_retries() {
+        let root = test_dir("dpi-oversized-fallback");
+        let prof_dir = root.join("profile");
+        // 20 frames 64x36 (16:9): at 36px -> 184,320 B <= 200 KiB; at 2x 72px (128x72) -> 737,280 B > 200 KiB.
+        let make_wide_anim = |c1: [u8; 3], c2: [u8; 3]| {
+            let mut out = Vec::new();
+            let palette = [c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]];
+            let mut enc = gif::Encoder::new(&mut out, 64, 36, &palette).unwrap();
+            enc.set_repeat(gif::Repeat::Infinite).unwrap();
+            for i in 0..20 {
+                let mut frame =
+                    gif::Frame::from_indexed_pixels(64, 36, vec![(i % 2) as u8; 64 * 36], None);
+                frame.delay = 5;
+                enc.write_frame(&frame).unwrap();
+            }
+            drop(enc);
+            out
+        };
+        let saved_gif = make_wide_anim([20, 120, 220], [220, 120, 20]);
+        let pick_gif = make_wide_anim([30, 200, 90], [200, 30, 90]);
+        let drop_gif = make_wide_anim([180, 40, 200], [40, 180, 200]);
+        let pick_path = root.join("pick.gif");
+        let drop_path = root.join("drop.gif");
+        fs::write(&pick_path, &pick_gif).unwrap();
+        fs::write(&drop_path, &drop_gif).unwrap();
+
+        let displays = vec![
+            make_dpi_display(
+                r"\\.\DISPLAY1",
+                Area {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                1040,
+                96,
+                60,
+            ),
+            make_dpi_display(
+                r"\\.\DISPLAY2",
+                Area {
+                    left: 1920,
+                    top: 0,
+                    right: 5760,
+                    bottom: 2160,
+                },
+                2100,
+                192,
+                60,
+            ),
+        ];
+
+        let mut prof = Profile::open_in_place(&prof_dir).unwrap();
+        let cfg = Settings {
+            desktop_enabled: true,
+            cursor_enabled: true,
+            size_px: 36,
+            cursor_size_px: 36,
+            screen_id: r"\\.\DISPLAY2".into(),
+            cursor_follow_mode: crate::profile::CursorFollowMode::Instant,
+            ..Settings::default()
+        };
+        prof.save(
+            cfg,
+            Change::Import(root.join("desk.gif"), saved_gif.clone()),
+            Change::Import(root.join("cur.gif"), saved_gif.clone()),
+        )
+        .unwrap();
+
+        let budget = 200 * 1024;
+        let mut t = Instant::now();
+        // Start directly on 2x high-DPI secondary (requested 72px > 200 KiB budget for 20 frames).
+        let mut ctrl =
+            Controller::new_with_cache_budget(prof, displays.clone(), (2500, 500), t, true, budget)
+                .unwrap();
+        let mut ui = Ui::new();
+        let mut tray = None;
+        drain_decoders(&mut ctrl, &mut ui);
+        ctrl.tick(t, (2500, 500), &mut ui).unwrap();
+
+        // Both roles keep the user's custom GIF (NOT replaced by default), decoded at safe reference size,
+        // while retaining requested render size (128x72) and avoiding repeated retries.
+        for role in ROLES {
+            let idx = media::index(role);
+            assert_eq!(*ctrl.slots[idx].saved.bytes, saved_gif);
+            assert_eq!(ctrl.slots[idx].saved.requested, 72);
+            assert_eq!(ctrl.slots[idx].saved.animation.height, 36);
+            assert!(ctrl.slots[idx].saved.cache_bytes() <= budget);
+        }
+        assert_eq!(
+            ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap().size,
+            (128, 72)
+        );
+        assert_eq!(
+            ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap().size,
+            (128, 72)
+        );
+
+        let desk_gen = ctrl.slots[0].decoder.generation();
+        let cur_gen = ctrl.slots[1].decoder.generation();
+        for _ in 0..5 {
+            t += Duration::from_millis(20);
+            ctrl.tick(t, (2500, 500), &mut ui).unwrap();
+            ctrl.refresh_displays(displays.clone(), &mut ui);
+        }
+        assert_eq!(ctrl.slots[0].decoder.generation(), desk_gen);
+        assert_eq!(ctrl.slots[1].decoder.generation(), cur_gen);
+
+        // Pick + Apply on high-DPI secondary works for both roles and retains render size without retries.
+        ctrl.open_settings(&mut ui, t);
+        ctrl.handle_ui_action(
+            Action::Select(Role::Desktop, pick_path.clone(), false),
+            &mut ui,
+            &mut tray,
+            t,
+        );
+        ctrl.handle_ui_action(
+            Action::Select(Role::Cursor, pick_path, false),
+            &mut ui,
+            &mut tray,
+            t,
+        );
+        drain_decoders(&mut ctrl, &mut ui);
+        let apply_cfg = ctrl.draft.clone().unwrap();
+        ctrl.handle_ui_action(Action::Apply(apply_cfg, true), &mut ui, &mut tray, t);
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (2500, 500), &mut ui).unwrap();
+        for role in ROLES {
+            let idx = media::index(role);
+            assert_eq!(*ctrl.slots[idx].saved.bytes, pick_gif);
+            assert_eq!(ctrl.slots[idx].saved.requested, 72);
+            assert_eq!(ctrl.slots[idx].saved.animation.height, 36);
+            assert!(!ctrl.slots[idx].decoder.is_waiting());
+        }
+        assert_eq!(
+            ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap().size,
+            (128, 72)
+        );
+        assert_eq!(
+            ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap().size,
+            (128, 72)
+        );
+
+        // Immediate Drop import on high-DPI secondary succeeds and retains render size without retries.
+        ctrl.handle_ui_action(
+            Action::Select(Role::Desktop, drop_path, true),
+            &mut ui,
+            &mut tray,
+            t,
+        );
+        drain_decoders(&mut ctrl, &mut ui);
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (2500, 500), &mut ui).unwrap();
+        assert_eq!(*ctrl.slots[0].saved.bytes, drop_gif);
+        assert_eq!(ctrl.slots[0].saved.requested, 72);
+        assert_eq!(ctrl.slots[0].saved.animation.height, 36);
+        assert!(!ctrl.slots[0].decoder.is_waiting());
+        assert_eq!(
+            ctrl.desktop_sprite.as_ref().unwrap().pose().unwrap().size,
+            (128, 72)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_dpi_stale_uses_actual_hwnd_monitor_while_scaling_follows_pointer() {
+        let root = test_dir("dpi-stale-hwnd-monitor");
+        let prof_dir = root.join("profile");
+        let gif = make_solid_gif(32, 32, [60, 140, 220]);
+
+        let displays = vec![
+            make_dpi_display(
+                r"\\.\DISPLAY1",
+                Area {
+                    left: 0,
+                    top: 0,
+                    right: 3840,
+                    bottom: 2160,
+                },
+                2100,
+                144,
+                60,
+            ),
+            make_dpi_display(
+                r"\\.\DISPLAY2",
+                Area {
+                    left: -1920,
+                    top: 0,
+                    right: 0,
+                    bottom: 1080,
+                },
+                1040,
+                96,
+                60,
+            ),
+        ];
+
+        let mut prof = Profile::open_in_place(&prof_dir).unwrap();
+        let cfg = Settings {
+            desktop_enabled: true,
+            cursor_enabled: true,
+            cursor_size_px: 80,
+            cursor_offset_x_px: -60,
+            cursor_offset_y_px: 0,
+            cursor_follow_mode: crate::profile::CursorFollowMode::Instant,
+            ..Settings::default()
+        };
+        prof.save(
+            cfg,
+            Change::Import(root.join("d.gif"), gif.clone()),
+            Change::Import(root.join("c.gif"), gif),
+        )
+        .unwrap();
+
+        let mut t = Instant::now();
+        // Pointer at (10, 300) is on DISPLAY1 (144 DPI), while offset -60 puts cursor HWND at [-50..30]
+        // (50px on DISPLAY2 @ 96 DPI, 30px on DISPLAY1 @ 144 DPI).
+        let mut ctrl = Controller::new(prof, displays, (10, 300), t, true).unwrap();
+        let mut ui = Ui::new();
+        let mut tray = None;
+        drain_decoders(&mut ctrl, &mut ui);
+        ctrl.tick(t, (10, 300), &mut ui).unwrap();
+
+        let c_pose = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        // Scaling still follows pointer monitor (DISPLAY1, 144 DPI -> exact 80px and -60px offset).
+        assert_eq!(c_pose.size, (80, 80));
+        assert_eq!(c_pose.pos, (-50, 300));
+
+        // Event check compares actual HWND monitor (DISPLAY2 @ 96 DPI), avoiding redundant refresh.
+        let cur_hwnd = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap() as usize;
+        assert!(!ctrl.overlay_dpi_stale(cur_hwnd, 96, 96));
+        assert!(ctrl.overlay_dpi_stale(cur_hwnd, 120, 120));
+        assert!(ctrl.overlay_dpi_stale(cur_hwnd, 144, 144));
+
+        // Reverse boundary straddle: pointer on DISPLAY2 (-10, 300 @ 96 DPI) with positive offset +45
+        // scaled to +30 -> HWND at [20..73] (entirely on DISPLAY1 @ 144 DPI).
+        let mut draft = ctrl.profile.settings.clone();
+        draft.cursor_offset_x_px = 45;
+        ctrl.handle_ui_action(Action::Apply(draft, true), &mut ui, &mut tray, t);
+        t += Duration::from_millis(20);
+        ctrl.tick(t, (-10, 300), &mut ui).unwrap();
+
+        let c_pose_rev = ctrl.cursor_sprite.as_ref().unwrap().pose().unwrap();
+        // Scaling still follows pointer monitor (DISPLAY2, 96/144 = 2/3 -> 53px size, +30px offset).
+        assert_eq!(c_pose_rev.size, (53, 53));
+        assert_eq!(c_pose_rev.pos, (20, 300));
+
+        // Actual HWND is on DISPLAY1 (144 DPI), so 144 DPI event is NOT stale while 96/120 IS stale.
+        let cur_hwnd_rev = ctrl.cursor_sprite.as_ref().unwrap().hwnd().unwrap() as usize;
+        assert!(!ctrl.overlay_dpi_stale(cur_hwnd_rev, 144, 144));
+        assert!(ctrl.overlay_dpi_stale(cur_hwnd_rev, 96, 96));
+        assert!(ctrl.overlay_dpi_stale(cur_hwnd_rev, 120, 120));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

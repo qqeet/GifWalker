@@ -22,6 +22,7 @@ Let your favorite GIF walk along the taskbar or follow your cursor. No extra fea
 - **Click-through** and **always-on-top** are independent toggles, so the desktop pet does not steal mouse clicks.
 - **Start at sign-in** is opt-in. It writes the per-user startup entry only after you enable it and select Apply.
 - Cursor updates follow the refresh rate of the monitor under the pointer and settle to about 30 Hz after roughly 150 ms of no movement, reducing unnecessary CPU use.
+- The desktop pet and cursor companion scale automatically per monitor DPI, with sizes and offsets based on the primary display.
 
 ## Requirements
 

@@ -5,7 +5,12 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_REFRESH_HZ: u32 = 60;
 pub const MIN_REFRESH_HZ: u32 = 24;
 pub const MAX_REFRESH_HZ: u32 = 1000;
+pub const DEFAULT_DPI: u32 = 96;
+pub const MIN_EFFECTIVE_DPI: u32 = 48;
+pub const MAX_EFFECTIVE_DPI: u32 = 960;
 pub const CURSOR_MAX_WIDTH_PX: u32 = 1024;
+pub const MAX_SCALED_DESKTOP_HEIGHT_PX: u32 = 2048;
+pub const MAX_SCALED_CURSOR_HEIGHT_PX: u32 = CURSOR_MAX_WIDTH_PX;
 pub const CURSOR_STATIONARY_GRACE_SECS: f64 = 0.15;
 pub const CURSOR_IDLE_MAX_INTERVAL_MS: f64 = 1000.0 / 30.0;
 pub const CURSOR_FLIP_JITTER_PX: i32 = 3;
@@ -39,6 +44,32 @@ impl Area {
             && other.right >= self.right - 2
             && other.bottom >= self.bottom - 2
     }
+
+    pub fn intersection_area(self, other: Self) -> u64 {
+        let w = (i64::from(self.right.min(other.right)) - i64::from(self.left.max(other.left)))
+            .max(0) as u64;
+        let h = (i64::from(self.bottom.min(other.bottom)) - i64::from(self.top.max(other.top)))
+            .max(0) as u64;
+        w.saturating_mul(h)
+    }
+
+    pub fn distance_sq_to(self, other: Self) -> u128 {
+        let dx = if self.right < other.left {
+            (i64::from(other.left) - i64::from(self.right)) as u128
+        } else if other.right < self.left {
+            (i64::from(self.left) - i64::from(other.right)) as u128
+        } else {
+            0
+        };
+        let dy = if self.bottom < other.top {
+            (i64::from(other.top) - i64::from(self.bottom)) as u128
+        } else if other.bottom < self.top {
+            (i64::from(self.top) - i64::from(other.bottom)) as u128
+        } else {
+            0
+        };
+        dx * dx + dy * dy
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +83,14 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn effective_dpi_x(&self) -> u32 {
+        normalize_dpi(self.dpi_x)
+    }
+
+    pub fn effective_dpi_y(&self) -> u32 {
+        normalize_dpi(self.dpi_y)
+    }
+
     pub fn scale_x(&self) -> f64 {
         if self.dpi_x > 0 {
             f64::from(self.dpi_x) / 96.0
@@ -69,12 +108,103 @@ impl Display {
     }
 }
 
+pub fn normalize_dpi(dpi: u32) -> u32 {
+    if dpi == 0 {
+        DEFAULT_DPI
+    } else {
+        dpi.clamp(MIN_EFFECTIVE_DPI, MAX_EFFECTIVE_DPI)
+    }
+}
+
 pub fn normalize_refresh_hz(hz: i32) -> u32 {
     if (MIN_REFRESH_HZ as i32..=MAX_REFRESH_HZ as i32).contains(&hz) {
         hz as u32
     } else {
         DEFAULT_REFRESH_HZ
     }
+}
+
+pub fn primary(displays: &[Display]) -> &Display {
+    &displays[0]
+}
+
+pub fn scale_offset_px(offset_px: i32, target_dpi: u32, reference_dpi: u32) -> i32 {
+    let target = normalize_dpi(target_dpi);
+    let reference = normalize_dpi(reference_dpi);
+    if target == reference || offset_px == 0 {
+        return offset_px;
+    }
+    let scaled = (f64::from(offset_px) * f64::from(target) / f64::from(reference)).round();
+    if !scaled.is_finite() {
+        return offset_px;
+    }
+    scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+pub fn scale_size_px(
+    size_px: u32,
+    target_dpi: u32,
+    reference_dpi: u32,
+    min_px: u32,
+    max_px: u32,
+) -> u32 {
+    let lo = min_px.max(1);
+    let hi = max_px.max(lo);
+    let target = normalize_dpi(target_dpi);
+    let reference = normalize_dpi(reference_dpi);
+    if target == reference {
+        return size_px.clamp(lo, hi);
+    }
+    let scaled = (f64::from(size_px) * f64::from(target) / f64::from(reference)).round();
+    if !scaled.is_finite() {
+        return size_px.clamp(lo, hi);
+    }
+    scaled.clamp(f64::from(lo), f64::from(hi)) as u32
+}
+
+pub fn scaled_desktop_height_px(s: &Settings, target: &Display, primary: &Display) -> u32 {
+    let base = s.size_px.clamp(24, 320) as u32;
+    scale_size_px(
+        base,
+        target.effective_dpi_y(),
+        primary.effective_dpi_y(),
+        1,
+        MAX_SCALED_DESKTOP_HEIGHT_PX,
+    )
+}
+
+pub fn scaled_desktop_vertical_offset_px(s: &Settings, target: &Display, primary: &Display) -> i32 {
+    scale_offset_px(
+        s.vertical_offset_px,
+        target.effective_dpi_y(),
+        primary.effective_dpi_y(),
+    )
+}
+
+pub fn scaled_cursor_height_px(s: &Settings, target: &Display, primary: &Display) -> u32 {
+    let base = s.cursor_size_px.clamp(16, 256) as u32;
+    scale_size_px(
+        base,
+        target.effective_dpi_y(),
+        primary.effective_dpi_y(),
+        1,
+        MAX_SCALED_CURSOR_HEIGHT_PX,
+    )
+}
+
+pub fn scaled_cursor_offset_px(s: &Settings, target: &Display, primary: &Display) -> (i32, i32) {
+    (
+        scale_offset_px(
+            s.cursor_offset_x_px,
+            target.effective_dpi_x(),
+            primary.effective_dpi_x(),
+        ),
+        scale_offset_px(
+            s.cursor_offset_y_px,
+            target.effective_dpi_y(),
+            primary.effective_dpi_y(),
+        ),
+    )
 }
 
 pub fn selected<'a>(displays: &'a [Display], s: &Settings) -> &'a Display {
@@ -89,6 +219,31 @@ pub fn under(displays: &[Display], point: (i32, i32)) -> &Display {
         .iter()
         .find(|d| d.area.contains(point))
         .unwrap_or(&displays[0])
+}
+
+pub fn under_rect(displays: &[Display], rect: Area) -> &Display {
+    let mut best = &displays[0];
+    let mut best_overlap = rect.intersection_area(best.area);
+    for d in &displays[1..] {
+        let overlap = rect.intersection_area(d.area);
+        if overlap > best_overlap {
+            best_overlap = overlap;
+            best = d;
+        }
+    }
+    if best_overlap > 0 {
+        return best;
+    }
+    let mut nearest = &displays[0];
+    let mut best_dist = rect.distance_sq_to(nearest.area);
+    for d in &displays[1..] {
+        let dist = rect.distance_sq_to(d.area);
+        if dist < best_dist {
+            best_dist = dist;
+            nearest = d;
+        }
+    }
+    nearest
 }
 
 pub fn clamp_picked_range(
@@ -148,6 +303,10 @@ pub fn min_visible_height_px(full_height_px: i32) -> i32 {
 }
 
 pub fn desktop(d: &Display, s: &Settings, aspect: f64) -> Layout {
+    desktop_for_display(d, d, s, aspect)
+}
+
+pub fn desktop_for_display(d: &Display, primary: &Display, s: &Settings, aspect: f64) -> Layout {
     let a = d.area;
     let w = d.work;
     let (left, right, floor, taskbar_mode) = if s.mode == WalkMode::Taskbar {
@@ -185,11 +344,12 @@ pub fn desktop(d: &Display, s: &Settings, aspect: f64) -> Layout {
     } else {
         1
     };
-    let max_h = (floor - a.top).max(1);
-    let target_h = s.size_px.clamp(24, 320).min(max_h).max(1) as u32;
+    let max_h = (floor - a.top).max(1) as u32;
+    let target_h = scaled_desktop_height_px(s, d, primary).min(max_h).max(1);
     let (width, height) = fit(aspect, target_h, limit);
     let h = height as i32;
     let base = floor - h;
+    let vertical_offset = scaled_desktop_vertical_offset_px(s, d, primary);
     let (y, visible) = if !taskbar_mode {
         (base, h)
     } else if s.clip_at_taskbar {
@@ -197,13 +357,13 @@ pub fn desktop(d: &Display, s: &Settings, aspect: f64) -> Layout {
         let clip_bottom = w.bottom;
         let min_top = (a.top.max(w.top)).min(a.top.max(clip_bottom - min_visible));
         let max_top = min_top.max(clip_bottom - min_visible);
-        let clamped_top = (base + s.vertical_offset_px).clamp(min_top, max_top);
+        let clamped_top = base.saturating_add(vertical_offset).clamp(min_top, max_top);
         let clipped_bottom = (clamped_top + h).min(clip_bottom);
         (clamped_top, (clipped_bottom - clamped_top).clamp(1, h))
     } else {
         let min_top = a.top;
         let max_top = min_top.max(a.bottom - h);
-        let clamped_top = (base + s.vertical_offset_px).clamp(min_top, max_top);
+        let clamped_top = base.saturating_add(vertical_offset).clamp(min_top, max_top);
         let visible_bottom = (clamped_top + h).min(a.bottom);
         (clamped_top, (visible_bottom - clamped_top).clamp(1, h))
     };
@@ -322,9 +482,13 @@ pub struct Follower {
 
 impl Follower {
     pub fn new(p: (i32, i32), s: &Settings, now: Instant) -> Self {
+        Self::new_with_offset(p, (s.cursor_offset_x_px, s.cursor_offset_y_px), s, now)
+    }
+
+    pub fn new_with_offset(p: (i32, i32), offset: (i32, i32), s: &Settings, now: Instant) -> Self {
         Self {
-            x: f64::from(p.0 + s.cursor_offset_x_px),
-            y: f64::from(p.1 + s.cursor_offset_y_px),
+            x: f64::from(p.0.saturating_add(offset.0)),
+            y: f64::from(p.1.saturating_add(offset.1)),
             anchor: p.0,
             right: s.cursor_original_facing == SourceFacing::Right,
             last: p,
@@ -342,14 +506,28 @@ impl Follower {
     }
 
     pub fn is_settled(&self, p: (i32, i32), s: &Settings) -> bool {
-        let tx = f64::from(p.0 + s.cursor_offset_x_px);
-        let ty = f64::from(p.1 + s.cursor_offset_y_px);
+        self.is_settled_with_offset(p, (s.cursor_offset_x_px, s.cursor_offset_y_px))
+    }
+
+    pub fn is_settled_with_offset(&self, p: (i32, i32), offset: (i32, i32)) -> bool {
+        let tx = f64::from(p.0.saturating_add(offset.0));
+        let ty = f64::from(p.1.saturating_add(offset.1));
         (tx - self.x).abs() < 1e-6 && (ty - self.y).abs() < 1e-6
     }
 
     pub fn reset(&mut self, p: (i32, i32), s: &Settings, now: Instant) {
-        self.x = f64::from(p.0 + s.cursor_offset_x_px);
-        self.y = f64::from(p.1 + s.cursor_offset_y_px);
+        self.reset_with_offset(p, (s.cursor_offset_x_px, s.cursor_offset_y_px), s, now);
+    }
+
+    pub fn reset_with_offset(
+        &mut self,
+        p: (i32, i32),
+        offset: (i32, i32),
+        s: &Settings,
+        now: Instant,
+    ) {
+        self.x = f64::from(p.0.saturating_add(offset.0));
+        self.y = f64::from(p.1.saturating_add(offset.1));
         self.anchor = p.0;
         self.right = s.cursor_original_facing == SourceFacing::Right;
         self.last = p;
@@ -377,8 +555,30 @@ impl Follower {
         hz: u32,
         next_gif_due: Option<Instant>,
     ) -> ((i32, i32), bool, Duration) {
-        let tx = f64::from(p.0 + s.cursor_offset_x_px);
-        let ty = f64::from(p.1 + s.cursor_offset_y_px);
+        self.step_with_offset_and_gif_due(
+            p,
+            (s.cursor_offset_x_px, s.cursor_offset_y_px),
+            s,
+            dt,
+            now,
+            hz,
+            next_gif_due,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_offset_and_gif_due(
+        &mut self,
+        p: (i32, i32),
+        offset: (i32, i32),
+        s: &Settings,
+        dt: f64,
+        now: Instant,
+        hz: u32,
+        next_gif_due: Option<Instant>,
+    ) -> ((i32, i32), bool, Duration) {
+        let tx = f64::from(p.0.saturating_add(offset.0));
+        let ty = f64::from(p.1.saturating_add(offset.1));
         let dt_clamped = dt.clamp(0.0, 0.1);
         if s.cursor_follow_mode == CursorFollowMode::Smooth {
             let tau = (f64::from(s.cursor_lag_ms.max(5)) / 1000.0).max(0.005);
@@ -526,5 +726,349 @@ impl DeterministicPacer {
         }
         self.current_interval_ms = idle_ms;
         idle_ms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_display(id: &str, area: Area, work: Area, hz: u32, dpi_x: u32, dpi_y: u32) -> Display {
+        Display {
+            info: Screen {
+                id: id.into(),
+                label: id.into(),
+                left: area.left,
+                top: area.top,
+                right: area.right,
+                bottom: area.bottom,
+            },
+            area,
+            work,
+            hz,
+            dpi_x,
+            dpi_y,
+        }
+    }
+
+    #[test]
+    fn dpi_scaling_same_unequal_signed_limits_and_fallback() {
+        let primary_144 = make_display(
+            r"\\.\DISPLAY1",
+            Area {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            },
+            Area {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2100,
+            },
+            144,
+            144,
+            144,
+        );
+        let secondary_96 = make_display(
+            r"\\.\DISPLAY2",
+            Area {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            Area {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1040,
+            },
+            60,
+            96,
+            96,
+        );
+        let secondary_192 = make_display(
+            r"\\.\DISPLAY3",
+            Area {
+                left: 3840,
+                top: 0,
+                right: 5760,
+                bottom: 1080,
+            },
+            Area {
+                left: 3840,
+                top: 0,
+                right: 5760,
+                bottom: 1040,
+            },
+            240,
+            192,
+            192,
+        );
+        let s = Settings {
+            size_px: 270,
+            vertical_offset_px: 38,
+            cursor_size_px: 124,
+            cursor_offset_x_px: -40,
+            cursor_offset_y_px: 22,
+            ..Settings::default()
+        };
+
+        // Same DPI (primary as reference): exact preservation.
+        assert_eq!(
+            scaled_desktop_height_px(&s, &primary_144, &primary_144),
+            270
+        );
+        assert_eq!(
+            scaled_desktop_vertical_offset_px(&s, &primary_144, &primary_144),
+            38
+        );
+        assert_eq!(scaled_cursor_height_px(&s, &primary_144, &primary_144), 124);
+        assert_eq!(
+            scaled_cursor_offset_px(&s, &primary_144, &primary_144),
+            (-40, 22)
+        );
+
+        // Downscale 144 -> 96 (ratio 2/3): signed offsets and sizes scale accurately.
+        assert_eq!(
+            scaled_desktop_height_px(&s, &secondary_96, &primary_144),
+            180
+        );
+        assert_eq!(
+            scaled_desktop_vertical_offset_px(&s, &secondary_96, &primary_144),
+            25
+        );
+        assert_eq!(scaled_cursor_height_px(&s, &secondary_96, &primary_144), 83);
+        assert_eq!(
+            scaled_cursor_offset_px(&s, &secondary_96, &primary_144),
+            (-27, 15)
+        );
+
+        // Upscale 96 -> 192 (ratio 2.0): exceeds base 320/256 caps safely up to scaled max limits.
+        assert_eq!(
+            scaled_desktop_height_px(&s, &secondary_192, &secondary_96),
+            540
+        );
+        assert_eq!(
+            scaled_desktop_vertical_offset_px(&s, &secondary_192, &secondary_96),
+            76
+        );
+        assert_eq!(
+            scaled_cursor_height_px(&s, &secondary_192, &secondary_96),
+            248
+        );
+        assert_eq!(
+            scaled_cursor_offset_px(&s, &secondary_192, &secondary_96),
+            (-80, 44)
+        );
+
+        // Symmetric negative vertical offset & zero offset.
+        assert_eq!(scale_offset_px(-38, 96, 144), -25);
+        assert_eq!(scale_offset_px(0, 192, 96), 0);
+
+        // Fallback & safe bounds for invalid or extreme DPI values.
+        assert_eq!(normalize_dpi(0), DEFAULT_DPI);
+        assert_eq!(normalize_dpi(1), MIN_EFFECTIVE_DPI);
+        assert_eq!(normalize_dpi(100_000), MAX_EFFECTIVE_DPI);
+        let huge_dpi = make_display(
+            r"\\.\DISPLAY_EXTREME",
+            secondary_192.area,
+            secondary_192.work,
+            60,
+            100_000,
+            100_000,
+        );
+        let zero_dpi = make_display(
+            r"\\.\DISPLAY_ZERO",
+            secondary_96.area,
+            secondary_96.work,
+            60,
+            0,
+            0,
+        );
+        let max_s = Settings {
+            size_px: 320,
+            cursor_size_px: 256,
+            ..Settings::default()
+        };
+        assert_eq!(
+            scaled_desktop_height_px(&max_s, &huge_dpi, &zero_dpi),
+            MAX_SCALED_DESKTOP_HEIGHT_PX
+        );
+        assert_eq!(
+            scaled_cursor_height_px(&max_s, &huge_dpi, &zero_dpi),
+            MAX_SCALED_CURSOR_HEIGHT_PX
+        );
+        assert_eq!(scaled_desktop_height_px(&s, &zero_dpi, &primary_144), 180);
+    }
+
+    #[test]
+    fn desktop_layout_dpi_respects_taskbar_clipping_negative_origin_and_custom_segment() {
+        let primary = make_display(
+            r"\\.\DISPLAY1",
+            Area {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            },
+            Area {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2100,
+            },
+            144,
+            144,
+            144,
+        );
+        let secondary = make_display(
+            r"\\.\DISPLAY2",
+            Area {
+                left: -1920,
+                top: -200,
+                right: 0,
+                bottom: 880,
+            },
+            Area {
+                left: -1920,
+                top: -200,
+                right: 0,
+                bottom: 840,
+            },
+            60,
+            96,
+            96,
+        );
+
+        let mut s = Settings {
+            size_px: 270,
+            mode: WalkMode::Taskbar,
+            vertical_offset_px: 38,
+            clip_at_taskbar: true,
+            custom_left_px: 0,
+            custom_right_px: 3837,
+            custom_baseline_y_px: 2090,
+            ..Settings::default()
+        };
+
+        // Primary taskbar mode (exact physical size & offset).
+        let l_pri = desktop_for_display(&primary, &primary, &s, 1.0);
+        assert_eq!(l_pri.left, 0);
+        assert_eq!(l_pri.right, 3840);
+        assert_eq!((l_pri.width, l_pri.height), (270, 270));
+        assert_eq!(l_pri.y, 2100 - 270 + 38);
+        assert_eq!(l_pri.visible, 270 - 38);
+
+        // Secondary taskbar mode with clipping & negative screen origin.
+        let l_sec_clip = desktop_for_display(&secondary, &primary, &s, 1.0);
+        assert_eq!(l_sec_clip.left, -1920);
+        assert_eq!(l_sec_clip.right, 0);
+        assert_eq!((l_sec_clip.width, l_sec_clip.height), (180, 180));
+        assert_eq!(l_sec_clip.y, 840 - 180 + 25);
+        assert_eq!(l_sec_clip.visible, 180 - 25);
+
+        // Secondary taskbar mode without clipping.
+        s.clip_at_taskbar = false;
+        let l_sec_unclip = desktop_for_display(&secondary, &primary, &s, 1.0);
+        assert_eq!(l_sec_unclip.y, 840 - 180 + 25);
+        assert_eq!(l_sec_unclip.visible, 180);
+
+        // Secondary negative vertical offset.
+        s.clip_at_taskbar = true;
+        s.vertical_offset_px = -38;
+        let l_sec_neg = desktop_for_display(&secondary, &primary, &s, 1.0);
+        assert_eq!(l_sec_neg.y, 840 - 180 - 25);
+        assert_eq!(l_sec_neg.visible, 180);
+
+        // Primary CustomSegment preserves exact absolute coordinates & baseline.
+        s.mode = WalkMode::CustomSegment;
+        let l_custom_pri = desktop_for_display(&primary, &primary, &s, 1.0);
+        assert_eq!(l_custom_pri.left, 0);
+        assert_eq!(l_custom_pri.right, 3837);
+        assert_eq!(l_custom_pri.height, 270);
+        assert_eq!(l_custom_pri.y, 2090 - 270);
+        assert_eq!(l_custom_pri.visible, 270);
+
+        // Secondary CustomSegment keeps absolute coordinates & baseline unscaled while scaling sprite.
+        s.custom_left_px = -1600;
+        s.custom_right_px = -400;
+        s.custom_baseline_y_px = 700;
+        let l_custom_sec = desktop_for_display(&secondary, &primary, &s, 1.0);
+        assert_eq!(l_custom_sec.left, -1600);
+        assert_eq!(l_custom_sec.right, -400);
+        assert_eq!(l_custom_sec.height, 180);
+        assert_eq!(l_custom_sec.y, 700 - 180);
+        assert_eq!(l_custom_sec.visible, 180);
+    }
+
+    #[test]
+    fn under_rect_picks_largest_overlap_and_nearest_offscreen() {
+        let primary = make_display(
+            r"\\.\DISPLAY1",
+            Area {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            Area {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            60,
+            144,
+            144,
+        );
+        let left_sec = make_display(
+            r"\\.\DISPLAY2",
+            Area {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            Area {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1040,
+            },
+            60,
+            96,
+            96,
+        );
+        let displays = [primary, left_sec];
+
+        // Straddling mostly on DISPLAY2 (60px left, 40px right) -> DISPLAY2.
+        let mostly_left = Area {
+            left: -60,
+            top: 200,
+            right: 40,
+            bottom: 300,
+        };
+        assert_eq!(under_rect(&displays, mostly_left).info.id, r"\\.\DISPLAY2");
+
+        // Straddling mostly on DISPLAY1 (30px left, 70px right) -> DISPLAY1.
+        let mostly_right = Area {
+            left: -30,
+            top: 200,
+            right: 70,
+            bottom: 300,
+        };
+        assert_eq!(under_rect(&displays, mostly_right).info.id, r"\\.\DISPLAY1");
+
+        // Offscreen to the left -> nearest DISPLAY2.
+        let far_left = Area {
+            left: -2500,
+            top: 200,
+            right: -2400,
+            bottom: 300,
+        };
+        assert_eq!(under_rect(&displays, far_left).info.id, r"\\.\DISPLAY2");
     }
 }
